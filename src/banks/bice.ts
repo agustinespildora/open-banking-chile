@@ -8,8 +8,17 @@ import type { BrowserSession } from "../infrastructure/browser.js";
 // ─── BICE-specific constants ─────────────────────────────────────
 
 const BANK_URL = "https://banco.bice.cl/personas";
+const LOGIN_HOST_RE = /(^|\.)(login|auth)\.bice\.cl$/;
 
 // ─── BICE-specific helpers ───────────────────────────────────────
+
+export function isLoginUrl(url: string): boolean {
+  try {
+    return LOGIN_HOST_RE.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
 
 async function login(
   page: Page,
@@ -42,7 +51,7 @@ async function login(
   }
   await personasLink.click();
 
-  // Multi-redirect: banco.bice.cl → portalpersonas → auth.bice.cl
+  // Multi-redirect: banco.bice.cl → portalpersonas → login.bice.cl (antes auth.bice.cl)
   debugLog.push("4. Waiting for login form...");
   const browser = page.browser();
   let loginPage = page;
@@ -52,7 +61,7 @@ async function login(
       const interval = setInterval(async () => {
         const allPages = await browser.pages();
         for (const p of allPages) {
-          if (p.url().includes("auth.bice.cl")) {
+          if (isLoginUrl(p.url())) {
             loginPage = p;
             clearInterval(interval);
             clearTimeout(timeout);
@@ -98,7 +107,7 @@ async function login(
   await delay(3000);
   await doSave(loginPage, "04-after-login");
 
-  if (loginPage.url().includes("auth.bice.cl")) {
+  if (isLoginUrl(loginPage.url())) {
     const errorText = await loginPage.evaluate(() => {
       const el = document.querySelector('[class*="error"], [class*="alert"], [role="alert"]');
       return el ? (el as HTMLElement).innerText?.trim() : null;
