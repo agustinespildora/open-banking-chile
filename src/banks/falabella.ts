@@ -5,6 +5,13 @@ import type { BankMovement, BankScraper, CreditCardBalance, MovementSource, Scra
 import { MOVEMENT_SOURCE } from "../types.js";
 import { DebugLog, delay, deduplicateAcrossSources, deduplicateMovements, findChrome, monthYearLabel, normalizeDate, normalizeOwner, normalizeInstallments, parseChileanAmount, createCartolaDateContext, applyMonthYearHeader, resolveCartolaDate } from "../utils.js";
 import { submitFalabellaLogin } from "./falabella-login.js";
+import {
+  classifyDashboard,
+  FALABELLA_DASHBOARD_ATTEMPTS,
+  FALABELLA_NO_RETRY_ERROR,
+  nextRecoveryAction,
+  type DashboardState,
+} from "./falabella-recovery.js";
 
 // ─── Constants ───────────────────────────────────────────────────
 
@@ -66,7 +73,18 @@ async function screenshotIfEnabled(page: Page, name: string, enabled: boolean, d
 
 // ─── Login ───────────────────────────────────────────────────────
 
-async function login(page: Page, rut: string, password: string, debugLog: string[], doScreenshots: boolean, progress: (s: string) => void): Promise<{ success: true } | { success: false; error: string; screenshot?: string }> {
+async function login(
+  page: Page,
+  opts: {
+    rut: string;
+    password: string;
+    debugLog: string[];
+    doScreenshots: boolean;
+    progress: (s: string) => void;
+    retryLogin?: boolean;
+  },
+): Promise<{ success: true } | { success: false; error: string; screenshot?: string }> {
+  const { rut, password, debugLog, doScreenshots, progress, retryLogin } = opts;
   debugLog.push("1. Navigating to bank homepage...");
   progress("Abriendo sitio del banco...");
   await page.goto(BANK_URL, { waitUntil: "domcontentloaded" });
@@ -108,13 +126,21 @@ async function login(page: Page, rut: string, password: string, debugLog: string
   } catch { /* no popup */ }
 
   // Retry if products failed to load
-  try {
-    const retryBtn = page.getByText("Reintentar");
-    if (await retryBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
-      await retryBtn.click();
-      await delay(5000);
+  if (retryLogin === false) {
+    if (await page.getByText("Reintentar").isVisible().catch(() => false)) {
+      debugLog.push("  Products failed to load (Reintentar visible) — retryLogin: false, not retrying");
+      const ss = await page.screenshot().then((b) => b.toString("base64")).catch(() => undefined);
+      return { success: false, error: FALABELLA_NO_RETRY_ERROR, screenshot: ss };
     }
-  } catch { /* products loaded fine */ }
+  } else {
+    try {
+      const retryBtn = page.getByText("Reintentar");
+      if (await retryBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+        await retryBtn.click();
+        await delay(5000);
+      }
+    } catch { /* products loaded fine */ }
+  }
 
   // 2FA check
   const content = await page.content();
@@ -206,14 +232,18 @@ function cmrDashboardCard(page: Page) {
  * When `requirePattern` is set, wait until a *matching* card is visible (not
  * just any card). After account scraping only Cuenta Corriente may re-render
  * while CMR stays missing — passing `/CMR/i` avoids a false early return.
+ *
+ * With `retryLogin: false` it checks once (really waiting for the card, since
+ * `isVisible` ignores its timeout) and never clicks Reintentar or reloads.
  */
 async function ensureDashboardProducts(
   page: Page,
   debugLog: string[],
-  opts?: { requirePattern?: RegExp; label?: string },
-): Promise<boolean> {
+  opts?: { requirePattern?: RegExp; label?: string; retryLogin?: boolean },
+): Promise<DashboardState> {
   const label = opts?.label ?? "product card";
   const requirePattern = opts?.requirePattern;
+  const retryLogin = opts?.retryLogin;
 
   const anyCard = page
     .locator("a[id^='cardDetail'], a.div-product")
@@ -234,7 +264,15 @@ async function ensureDashboardProducts(
         )
     : anyCard;
 
-  for (let attempt = 0; attempt < 4; attempt++) {
+  const retry = page.getByRole("button", { name: /reintentar/i }).first()
+    .or(page.getByText(/reintentar/i).first());
+  // `.or()` unions can match two elements, and strict-mode visibility checks
+  // then throw (read as "not visible"); the single no-retry check can't afford that.
+  const isRetryVisible = () => retryLogin === false
+    ? retry.first().isVisible().catch(() => false)
+    : retry.isVisible({ timeout: 1500 }).catch(() => false);
+
+  for (let attempt = 0; attempt < FALABELLA_DASHBOARD_ATTEMPTS; attempt++) {
     // Lazy cards often appear only after scrolling the product strip.
     await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
     await delay(500);
@@ -242,17 +280,21 @@ async function ensureDashboardProducts(
     await delay(500);
     await page.evaluate(() => window.scrollTo(0, 0)).catch(() => {});
 
-    if (await targetCard.isVisible({ timeout: 12000 }).catch(() => false)) {
+    const targetVisible = retryLogin === false
+      ? await targetCard.first().waitFor({ state: "visible", timeout: 12000 }).then(() => true, () => false)
+      : await targetCard.isVisible({ timeout: 12000 }).catch(() => false);
+    if (targetVisible) {
       if (attempt > 0) {
         debugLog.push(`  Dashboard ${label} visible (after ${attempt} retr${attempt === 1 ? "y" : "ies"})`);
       }
-      return true;
+      return "ready";
     }
 
+    const action = nextRecoveryAction({ retryLogin, attempt, retryVisible: await isRetryVisible() });
+    if (action === "give-up") break;
+
     debugLog.push(`  Dashboard ${label} not visible — recovery attempt ${attempt + 1}`);
-    const retry = page.getByRole("button", { name: /reintentar/i }).first()
-      .or(page.getByText(/reintentar/i).first());
-    if (await retry.isVisible({ timeout: 1500 }).catch(() => false)) {
+    if (action === "click-retry") {
       await retry.click({ force: true }).catch(() => {});
       await delay(4000);
     } else {
@@ -262,8 +304,17 @@ async function ensureDashboardProducts(
       await dismissOverlays(page, debugLog);
     }
   }
-  debugLog.push(`  Dashboard ${label} still not visible after retries`);
-  return false;
+  const state = classifyDashboard({
+    targetVisible: false,
+    anyCardVisible: await anyCard.first().isVisible().catch(() => false),
+    retryVisible: await isRetryVisible(),
+  });
+  if (retryLogin === false) {
+    debugLog.push(`  Dashboard ${label} not visible (${state}) — retryLogin: false, no recovery`);
+  } else {
+    debugLog.push(`  Dashboard ${label} still not visible after retries`);
+  }
+  return state;
 }
 
 // ─── Account movements ──────────────────────────────────────────
@@ -504,7 +555,7 @@ async function paginateAccountMovements(page: Page, debugLog: string[]): Promise
 
 // ─── CMR credit card ────────────────────────────────────────────
 
-async function scrapeCreditCard(page: Page, debugLog: string[], doScreenshots: boolean, progress: (s: string) => void, ownerFilter: string): Promise<{ movements: BankMovement[]; creditCard: CreditCardBalance }> {
+async function scrapeCreditCard(page: Page, debugLog: string[], doScreenshots: boolean, progress: (s: string) => void, ownerFilter: string, retryLogin?: boolean): Promise<{ movements: BankMovement[]; creditCard: CreditCardBalance; dashboard: DashboardState }> {
   const creditCard: CreditCardBalance = { label: "CMR" };
   const allMovements: BankMovement[] = [];
 
@@ -517,15 +568,16 @@ async function scrapeCreditCard(page: Page, debugLog: string[], doScreenshots: b
   // public (unauthenticated) homepage — so a click from the dashboard is
   // required. Use a visible-only filter so the hidden "CMR Mastercard Elite"
   // links never shadow the real product card.
-  const cmrReady = await ensureDashboardProducts(page, debugLog, {
+  const dashboard = await ensureDashboardProducts(page, debugLog, {
     requirePattern: /CMR/i,
     label: "CMR card",
+    retryLogin,
   });
-  const cmrLink = cmrDashboardCard(page);
+  const cmrLink = retryLogin === false ? cmrDashboardCard(page).first() : cmrDashboardCard(page);
 
-  if (!cmrReady || !(await cmrLink.isVisible({ timeout: 5000 }).catch(() => false))) {
+  if (dashboard !== "ready" || !(await cmrLink.isVisible({ timeout: 5000 }).catch(() => false))) {
     debugLog.push("  [CMR] No CMR card found on dashboard");
-    return { movements: [], creditCard };
+    return { movements: [], creditCard, dashboard };
   }
 
   await cmrLink.click({ force: true }).catch(() => {});
@@ -605,7 +657,7 @@ async function scrapeCreditCard(page: Page, debugLog: string[], doScreenshots: b
   const tagged = cardMask ? allMovements.map(m => ({ ...m, card: cardMask })) : allMovements;
   creditCard.movements = deduplicateAcrossSources(deduplicateMovements(tagged));
 
-  return { movements: creditCard.movements, creditCard };
+  return { movements: creditCard.movements, creditCard, dashboard };
 }
 
 // ─── CMR Shadow DOM helpers ─────────────────────────────────────
@@ -1057,8 +1109,23 @@ async function paginateCmrMovements(page: Page, source: MovementSource, debugLog
 
 // ─── Main scrape function ────────────────────────────────────────
 
+async function logout(page: Page): Promise<void> {
+  try {
+    await page.evaluate(() => {
+      for (const el of Array.from(document.querySelectorAll("a, button, span"))) {
+        const text = (el as HTMLElement).innerText?.trim().toLowerCase();
+        if (text === "cerrar sesión" || text === "cerrar sesion" || text === "salir") {
+          (el as HTMLElement).click();
+          return;
+        }
+      }
+    });
+    await delay(2000);
+  } catch { /* best effort */ }
+}
+
 async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
-  const { rut, password, saveScreenshots: doScreenshots = false, owner = "B" } = options;
+  const { rut, password, saveScreenshots: doScreenshots = false, owner = "B", retryLogin } = options;
   const progress = options.onProgress || (() => {});
   const bank = "falabella";
 
@@ -1074,8 +1141,9 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
     const { page, debugLog } = session;
 
     // Login
-    const loginResult = await login(page, rut, password, debugLog, doScreenshots, progress);
+    const loginResult = await login(page, { rut, password, debugLog, doScreenshots, progress, retryLogin });
     if (!loginResult.success) {
+      if (loginResult.error === FALABELLA_NO_RETRY_ERROR) await logout(page);
       return {
         success: false,
         bank,
@@ -1085,6 +1153,19 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
         debug: debugLog.join("\n"),
       };
     }
+
+    const dashboardFailure = async (): Promise<ScrapeResult> => {
+      const screenshot = await page.screenshot().then((b) => b.toString("base64")).catch(() => undefined);
+      await logout(page);
+      return {
+        success: false,
+        bank,
+        accounts: [],
+        error: FALABELLA_NO_RETRY_ERROR,
+        screenshot,
+        debug: debugLog.join("\n"),
+      };
+    };
 
     const dashboardUrl = page.url();
     await screenshotIfEnabled(page, "04-post-login", doScreenshots, debugLog);
@@ -1098,8 +1179,10 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
     // "[CMR] No CMR card found on dashboard").
     debugLog.push("  Phase 1: CMR (fresh dashboard)...");
     progress("Navegando a tarjeta de crédito...");
-    await ensureDashboardProducts(page, debugLog, { requirePattern: /CMR/i, label: "CMR card" });
-    const { creditCard } = await scrapeCreditCard(page, debugLog, doScreenshots, progress, owner);
+    const cmrPhase = await ensureDashboardProducts(page, debugLog, { requirePattern: /CMR/i, label: "CMR card", retryLogin });
+    if (retryLogin === false && cmrPhase === "bank-error") return await dashboardFailure();
+    const { creditCard, dashboard: cmrDashboard } = await scrapeCreditCard(page, debugLog, doScreenshots, progress, owner, retryLogin);
+    if (retryLogin === false && cmrDashboard === "bank-error") return await dashboardFailure();
 
     // Phase 2: Account movements — return to dashboard for Cuenta Corriente.
     debugLog.push("  Navigating back to dashboard for cuenta...");
@@ -1114,10 +1197,12 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
     } catch { /* no popup */ }
 
     await dismissOverlays(page, debugLog);
-    await ensureDashboardProducts(page, debugLog, {
+    const accountPhase = await ensureDashboardProducts(page, debugLog, {
       requirePattern: /Cuenta Corriente|cuenta corriente/i,
       label: "Cuenta Corriente card",
+      retryLogin,
     });
+    if (retryLogin === false && accountPhase === "bank-error") return await dashboardFailure();
 
     const { movements: accountMovements, balance } = await scrapeAccountMovements(
       page,
@@ -1133,19 +1218,7 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
     await screenshotIfEnabled(page, "08-final", doScreenshots, debugLog);
     const ss = doScreenshots ? (await page.screenshot({ fullPage: true })).toString("base64") : undefined;
 
-    // Logout
-    try {
-      await page.evaluate(() => {
-        for (const el of Array.from(document.querySelectorAll("a, button, span"))) {
-          const text = (el as HTMLElement).innerText?.trim().toLowerCase();
-          if (text === "cerrar sesión" || text === "cerrar sesion" || text === "salir") {
-            (el as HTMLElement).click();
-            return;
-          }
-        }
-      });
-      await delay(2000);
-    } catch { /* best effort */ }
+    await logout(page);
 
     return {
       success: true,

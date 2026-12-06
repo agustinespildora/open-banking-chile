@@ -227,6 +227,28 @@ metadata de la tarjeta (`nextBillingDate`, `nextDueDate`, `lastStatement`,
 `billingPeriod`) siempre sale del estado de cuenta más reciente. Hoy solo lo usa
 Banco de Chile.
 
+### Sin reintentos automáticos (`retryLogin`)
+
+Cuando el banco no carga los productos tras el login, el scraper se recupera
+solo: hace clic en "Reintentar" o recarga la página, hasta 4 veces por
+dashboard. Para ejecuciones desatendidas (CI, cron) contra un banco que limita
+los logins conviene un solo intento y un error limpio. `retryLogin: false`
+desactiva esa recuperación:
+
+```typescript
+const result = await getBank("falabella")!.scrape({
+  rut: "12345678-9",
+  password: "mi_clave",
+  retryLogin: false,
+});
+```
+
+Si el dashboard queda en error (se ve "Reintentar" o no aparece ninguna
+tarjeta de producto), devuelve `success: false` con un error fijo en vez de un
+resultado parcial. Que falte un solo producto mientras los demás cargan bien
+(por ejemplo, no tener CMR) no cuenta como error. Default: `true`. Desde la CLI
+es `--no-retry`. Hoy solo lo usa Banco Falabella.
+
 ### Output
 
 ```json

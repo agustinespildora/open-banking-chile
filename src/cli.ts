@@ -33,6 +33,8 @@ Opciones:
   --statement-months <N>
                    Estados de cuenta de TC a leer, del más reciente hacia
                    atrás (default: 1). Solo Banco de Chile.
+  --no-retry       Un solo intento de login, sin "Reintentar" ni recargas
+                   (retryLogin: false). Solo Banco Falabella.
   --help, -h       Mostrar esta ayuda
 
 Variables de entorno:
@@ -136,6 +138,7 @@ Ejemplos:
     headful: flags.has("--headful"),
     ...(owner && { owner }),
     ...(statementMonths && { statementMonths }),
+    ...(flags.has("--no-retry") && { retryLogin: false }),
     onProgress: isTTY ? (step) => spinner.update(step) : undefined,
   });
 
