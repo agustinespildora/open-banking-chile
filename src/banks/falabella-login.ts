@@ -40,6 +40,23 @@ export function resolveFalabellaLoginSurface(input: {
   return "unknown";
 }
 
+/**
+ * Still on the logged-out public site: the login drawer is open, or no
+ * dashboard product card rendered while the public header ("Hazte cliente")
+ * shows. A card on screen always means a session.
+ */
+export function falabellaLoginIncomplete(input: {
+  loginFormVisible: boolean;
+  publicHeaderVisible: boolean;
+  anyCardVisible: boolean;
+}): boolean {
+  if (input.anyCardVisible) return false;
+  return input.loginFormVisible || input.publicHeaderVisible;
+}
+
+export const FALABELLA_LOGIN_INCOMPLETE_ERROR =
+  "Banco Falabella no completó el login: la página sigue en el sitio público.";
+
 /** RUT as `12345678-9` (max 10 chars on the new field). Dots and spaces stripped. */
 export function formatFalabellaLoginRut(rut: string): string {
   const noDots = rut.trim().replace(/[.\s]/g, "");

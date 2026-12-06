@@ -1,4 +1,4 @@
-import type { Page } from "puppeteer-core";
+import type { ElementHandle, Page } from "puppeteer-core";
 import type { BankMovement, BankScraper, ScrapeResult, ScraperOptions, CreditCardBalance, MovementSource } from "../types.js";
 import { MOVEMENT_SOURCE } from "../types.js";
 import { closePopups, delay, parseChileanAmount, normalizeDate, deduplicateMovements } from "../utils.js";
@@ -8,15 +8,44 @@ import type { BrowserSession } from "../infrastructure/browser.js";
 // ─── BICE-specific constants ─────────────────────────────────────
 
 const BANK_URL = "https://banco.bice.cl/personas";
+/** Where the homepage's Ingresar → Personas link sends you (`redirectAB()`). */
+export const BICE_PERSONAS_LOGIN_URL = "https://ingreso.bice.cl/personas/";
 const LOGIN_HOST_RE = /(^|\.)(login|auth)\.bice\.cl$/;
 
 // ─── BICE-specific helpers ───────────────────────────────────────
+
+/** Host, path and title of a page for the debug log; query strings are dropped. */
+export function describePage(url: string, title: string): string {
+  let where = url;
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname) where = `${parsed.hostname}${parsed.pathname}`;
+  } catch { /* keep raw */ }
+  const shortTitle = title.trim().replace(/\s+/g, " ").slice(0, 80);
+  return `${where} "${shortTitle}"`;
+}
 
 export function isLoginUrl(url: string): boolean {
   try {
     return LOGIN_HOST_RE.test(new URL(url).hostname);
   } catch {
     return false;
+  }
+}
+
+async function openPersonasFromDropdown(
+  page: Page,
+  loginDropdown: ElementHandle<Element>,
+  debugLog: string[],
+): Promise<ElementHandle<Element> | null> {
+  try {
+    await loginDropdown.click();
+    await delay(1500);
+    try { await page.waitForSelector(".dropdown-menu.show", { timeout: 5000 }); } catch { await loginDropdown.click(); await delay(2000); }
+    return await page.$('a[data-click="Personas"]');
+  } catch (err) {
+    debugLog.push(`  Login dropdown failed: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`);
+    return null;
   }
 }
 
@@ -28,28 +57,23 @@ async function login(
   doSave: (page: Page, name: string) => Promise<void>,
 ): Promise<{ success: boolean; error?: string; screenshot?: string; activePage?: Page }> {
   debugLog.push("1. Navigating to bank homepage...");
-  await page.goto(BANK_URL, { waitUntil: "networkidle2", timeout: 30000 });
+  const homepageLoaded = await page.goto(BANK_URL, { waitUntil: "networkidle2", timeout: 30000 }).then(() => true, () => false);
   await delay(2000);
   await doSave(page, "01-homepage");
 
   debugLog.push("2. Opening login dropdown...");
-  const loginDropdown = await page.$("#login-dropdown");
-  if (!loginDropdown) {
-    const ss = await page.screenshot({ encoding: "base64" });
-    return { success: false, error: "No se encontró el botón de login (#login-dropdown)", screenshot: ss as string };
-  }
-  await loginDropdown.click();
-  await delay(1500);
+  const loginDropdown = homepageLoaded ? await page.$("#login-dropdown") : null;
+  const personasLink = loginDropdown ? await openPersonasFromDropdown(page, loginDropdown, debugLog) : null;
 
-  try { await page.waitForSelector(".dropdown-menu.show", { timeout: 5000 }); } catch { await loginDropdown.click(); await delay(2000); }
-
-  debugLog.push("3. Clicking 'Personas'...");
-  const personasLink = await page.$('a[data-click="Personas"]');
-  if (!personasLink) {
-    const ss = await page.screenshot({ encoding: "base64" });
-    return { success: false, error: "No se encontró el link 'Personas'", screenshot: ss as string };
+  if (personasLink) {
+    debugLog.push("3. Clicking 'Personas'...");
+    await personasLink.click();
+  } else {
+    const title = await page.title().catch(() => "");
+    debugLog.push(`  Homepage login menu not available (${describePage(page.url(), title)})`);
+    debugLog.push(`3. Going straight to ${BICE_PERSONAS_LOGIN_URL}...`);
+    await page.goto(BICE_PERSONAS_LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
   }
-  await personasLink.click();
 
   // Multi-redirect: banco.bice.cl → portalpersonas → login.bice.cl (antes auth.bice.cl)
   debugLog.push("4. Waiting for login form...");
@@ -73,6 +97,8 @@ async function login(
     });
     await loginPage.waitForSelector("#username", { timeout: 15000 });
   } catch {
+    const title = await loginPage.title().catch(() => "");
+    debugLog.push(`  Login form not found on ${describePage(loginPage.url(), title)}`);
     const ss = await loginPage.screenshot({ encoding: "base64" });
     return { success: false, error: "No se cargó la página de login (timeout)", screenshot: ss as string };
   }
