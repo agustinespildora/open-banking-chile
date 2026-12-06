@@ -139,6 +139,14 @@ export interface ScraperOptions extends BankCredentials {
    * meses anteriores, que el banco solo expone dentro de su estado de cuenta.
    */
   statementMonths?: number;
+  /**
+   * Si el scraper puede recuperarse solo cuando el banco no carga los
+   * productos tras el login (clic en "Reintentar" o recarga de la página).
+   * Default: true. Con false hace un solo intento y, si el dashboard queda en
+   * error, devuelve success: false. Pensado para ejecuciones desatendidas
+   * contra bancos que limitan los logins. Hoy solo lo usa Banco Falabella.
+   */
+  retryLogin?: boolean;
   /** Callback de progreso para mostrar estado al usuario */
   onProgress?: (step: string) => void;
   /** Callback invocado en cada línea de debug en tiempo real */
