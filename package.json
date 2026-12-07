@@ -48,7 +48,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/agustinespildora/open-banking-chile.git"
+    "url": "git+https://github.com/agustinespildora/open-banking-chile.git"
   },
   "engines": {
     "node": ">=22.12.0"

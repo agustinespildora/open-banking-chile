@@ -228,3 +228,12 @@ Revisaremos que:
 - El scraper siga la interfaz `BankScraper`
 - Los errores se manejen correctamente (especialmente 2FA)
 - El código sea razonablemente limpio y documentado
+
+## Publicar una versión
+
+La publicación a npm la hace `.github/workflows/publish.yml` con trusted publishing (OIDC), sin tokens de npm.
+
+- **Versión estable:** en el PR, sube la versión con `npm version patch --no-git-tag-version` (o `minor` / `major`). Al mergear a `main`, el workflow publica esa versión como `latest`, crea el tag `vX.Y.Z` y el GitHub release. Si la versión ya está en npm, no hace nada.
+- **Versión de prueba:** corre el workflow a mano sobre una rama (`gh workflow run publish.yml --ref <rama>`). Publica `X.Y.(Z+1)-dev.<run>.g<sha>` bajo el dist-tag `dev`, sin tocar `latest`. El summary del run muestra la versión exacta para instalarla.
+
+Si el repo tiene la variable `DOWNSTREAM_BUMP_REPO` y el secret `DOWNSTREAM_DISPATCH_TOKEN`, después de una versión estable dispara el workflow `obc-bump.yml` (o `DOWNSTREAM_BUMP_WORKFLOW`) de ese repo con `version=X.Y.Z`.
