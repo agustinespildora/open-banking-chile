@@ -1,0 +1,123 @@
+name: Publish
+
+# npm trusted publishing (OIDC) is bound to this file name: no npm token.
+#
+# - Push to main: publishes package.json's version as `latest` if npm doesn't
+#   have it yet, tags vX.Y.Z, creates the GitHub release, and, when the
+#   DOWNSTREAM_BUMP_REPO variable is set, dispatches that repo's bump workflow.
+#   Merging a PR that bumps the version is the release.
+# - Manual run on another branch: publishes a prerelease under the `dev`
+#   dist-tag (next patch + `-dev.<run>.g<sha>`), leaving `latest` untouched.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Use npm with trusted publishing
+        run: npm install -g npm@^11.5.1
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          name=$(node -p "require('./package.json').name")
+          current=$(node -p "require('./package.json').version")
+          if [[ "$GITHUB_REF_NAME" == "main" ]]; then
+            if npm view "$name@$current" version >/dev/null 2>&1; then
+              echo "$name@$current is already on npm; nothing to publish."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            version="$current"
+            dist_tag=latest
+          else
+            version=$(node -p "const [a, b, c] = require('./package.json').version.split('-')[0].split('.').map(Number); \`\${a}.\${b}.\${c + 1}\`")
+            version="$version-dev.$GITHUB_RUN_NUMBER.g${GITHUB_SHA::7}"
+            dist_tag=dev
+          fi
+          {
+            echo "skip=false"
+            echo "name=$name"
+            echo "version=$version"
+            echo "dist_tag=$dist_tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        if: steps.version.outputs.skip == 'false'
+        run: npm ci
+
+      - name: Test
+        if: steps.version.outputs.skip == 'false'
+        run: npm test
+
+      - name: Set prerelease version
+        if: steps.version.outputs.skip == 'false' && steps.version.outputs.dist_tag == 'dev'
+        run: npm version "${{ steps.version.outputs.version }}" --no-git-tag-version
+
+      - name: Publish to npm
+        if: steps.version.outputs.skip == 'false'
+        run: npm publish --tag "${{ steps.version.outputs.dist_tag }}"
+
+      - name: Tag and create GitHub release
+        if: steps.version.outputs.skip == 'false' && steps.version.outputs.dist_tag == 'latest'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git tag "v$VERSION" "$GITHUB_SHA"
+          git push origin "v$VERSION"
+          gh release create "v$VERSION" --title "v$VERSION" --generate-notes --verify-tag
+
+      - name: Dispatch downstream bump
+        if: steps.version.outputs.skip == 'false' && steps.version.outputs.dist_tag == 'latest' && vars.DOWNSTREAM_BUMP_REPO != ''
+        env:
+          GH_TOKEN: ${{ secrets.DOWNSTREAM_DISPATCH_TOKEN }}
+          REPO: ${{ vars.DOWNSTREAM_BUMP_REPO }}
+          WORKFLOW: ${{ vars.DOWNSTREAM_BUMP_WORKFLOW || 'obc-bump.yml' }}
+          VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::DOWNSTREAM_DISPATCH_TOKEN is not set; skipping the downstream bump."
+            exit 0
+          fi
+          gh workflow run "$WORKFLOW" --repo "$REPO" -f "version=$VERSION"
+
+      - name: Summary
+        if: steps.version.outputs.skip == 'false'
+        env:
+          NAME: ${{ steps.version.outputs.name }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DIST_TAG: ${{ steps.version.outputs.dist_tag }}
+        shell: bash
+        run: |
+          {
+            echo "Published \`$NAME@$VERSION\` under \`$DIST_TAG\`."
+            echo
+            echo "Install: \`npm:$NAME@$VERSION\`"
+          } >> "$GITHUB_STEP_SUMMARY"
