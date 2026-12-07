@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   excludeLoanCalculator,
+  falabellaLoginIncomplete,
+  FALABELLA_LOGIN_INCOMPLETE_ERROR,
   FALABELLA_LOGIN_SELECTORS,
   formatFalabellaLoginRut,
   resolveFalabellaLoginSurface,
@@ -90,5 +92,27 @@ describe("resolveFalabellaLoginSurface", () => {
 
   it("returns unknown when neither RUT field is visible so the opener can retry", () => {
     expect(resolveFalabellaLoginSurface({ drawerRutVisible: false, legacyRutVisible: false })).toBe("unknown");
+  });
+});
+
+describe("falabellaLoginIncomplete", () => {
+  it("is incomplete when the login drawer is still open", () => {
+    expect(falabellaLoginIncomplete({ loginFormVisible: true, publicHeaderVisible: false, anyCardVisible: false })).toBe(true);
+  });
+
+  it("is incomplete when only the public header shows and no product card rendered", () => {
+    expect(falabellaLoginIncomplete({ loginFormVisible: false, publicHeaderVisible: true, anyCardVisible: false })).toBe(true);
+  });
+
+  it("trusts a visible product card over any public-site marker", () => {
+    expect(falabellaLoginIncomplete({ loginFormVisible: true, publicHeaderVisible: true, anyCardVisible: true })).toBe(false);
+  });
+
+  it("does not flag an empty dashboard without public-site markers", () => {
+    expect(falabellaLoginIncomplete({ loginFormVisible: false, publicHeaderVisible: false, anyCardVisible: false })).toBe(false);
+  });
+
+  it("uses a fixed error with no page text", () => {
+    expect(FALABELLA_LOGIN_INCOMPLETE_ERROR).toMatch(/^Banco Falabella no completó el login/);
   });
 });

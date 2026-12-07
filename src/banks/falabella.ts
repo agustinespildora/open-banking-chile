@@ -4,7 +4,12 @@ import { chromium, type Browser, type Page } from "playwright-core";
 import type { BankMovement, BankScraper, CreditCardBalance, MovementSource, ScrapeResult, ScraperOptions } from "../types.js";
 import { MOVEMENT_SOURCE } from "../types.js";
 import { DebugLog, delay, deduplicateAcrossSources, deduplicateMovements, findChrome, monthYearLabel, normalizeDate, normalizeOwner, normalizeInstallments, parseChileanAmount, createCartolaDateContext, applyMonthYearHeader, resolveCartolaDate } from "../utils.js";
-import { submitFalabellaLogin } from "./falabella-login.js";
+import {
+  FALABELLA_LOGIN_INCOMPLETE_ERROR,
+  FALABELLA_LOGIN_SELECTORS,
+  falabellaLoginIncomplete,
+  submitFalabellaLogin,
+} from "./falabella-login.js";
 import {
   classifyDashboard,
   FALABELLA_DASHBOARD_ATTEMPTS,
@@ -159,6 +164,12 @@ async function login(
     return { success: false, error: `Error del banco: ${errorText.trim()}`, screenshot: ss };
   }
 
+  if (await page.locator(FALABELLA_LOGIN_SELECTORS.password).first().isVisible().catch(() => false)) {
+    debugLog.push("  Login form still open after submit");
+    const ss = await page.screenshot().then((b) => b.toString("base64")).catch(() => undefined);
+    return { success: false, error: FALABELLA_LOGIN_INCOMPLETE_ERROR, screenshot: ss };
+  }
+
   debugLog.push("6. Login OK!");
   progress("Sesión iniciada correctamente");
   return { success: true };
@@ -222,6 +233,23 @@ function cmrDashboardCard(page: Page) {
     );
 }
 
+/** Any product card on the www dashboard. */
+function anyDashboardCard(page: Page) {
+  return page
+    .locator("a[id^='cardDetail'], a.div-product")
+    .filter({ visible: true })
+    .first()
+    .or(page.getByRole("link", { name: /Cuenta Corriente \d/ }).first());
+}
+
+async function isLoginIncomplete(page: Page): Promise<boolean> {
+  return falabellaLoginIncomplete({
+    loginFormVisible: await page.locator(FALABELLA_LOGIN_SELECTORS.password).first().isVisible().catch(() => false),
+    publicHeaderVisible: await page.getByRole("button", { name: /^hazte cliente$/i }).first().isVisible().catch(() => false),
+    anyCardVisible: await anyDashboardCard(page).first().isVisible().catch(() => false),
+  });
+}
+
 /**
  * The www dashboard product cards (Cuenta Corriente, CMR Mastercard, …)
  * lazy-load and sometimes fail to render after navigating back to the
@@ -245,11 +273,7 @@ async function ensureDashboardProducts(
   const requirePattern = opts?.requirePattern;
   const retryLogin = opts?.retryLogin;
 
-  const anyCard = page
-    .locator("a[id^='cardDetail'], a.div-product")
-    .filter({ visible: true })
-    .first()
-    .or(page.getByRole("link", { name: /Cuenta Corriente \d/ }).first());
+  const anyCard = anyDashboardCard(page);
 
   const targetCard = requirePattern
     ? page
@@ -331,10 +355,13 @@ async function scrapeAccountMovements(page: Page, debugLog: string[], doScreensh
   let navigated = false;
 
   if (await ccLink.isVisible({ timeout: 5000 }).catch(() => false)) {
-    await ccLink.click();
-    await page.waitForLoadState("networkidle").catch(() => {});
-    await delay(3000);
-    navigated = true;
+    navigated = await ccLink.click({ timeout: 10_000 }).then(() => true, () => false);
+    if (navigated) {
+      await page.waitForLoadState("networkidle").catch(() => {});
+      await delay(3000);
+    } else {
+      debugLog.push("  [Cuenta] Could not click Cuenta Corriente card");
+    }
   }
 
   if (!navigated) {
@@ -343,7 +370,7 @@ async function scrapeAccountMovements(page: Page, debugLog: string[], doScreensh
       const link = page.locator("a, button, [role='tab']").filter({ hasText: new RegExp(text, "i") }).first();
       if (await link.isVisible({ timeout: 2000 }).catch(() => false)) {
         try {
-          await link.click();
+          await link.click({ timeout: 10_000 });
           await delay(4000);
           navigated = true;
           break;
@@ -356,8 +383,7 @@ async function scrapeAccountMovements(page: Page, debugLog: string[], doScreensh
     // Try clicking any account-like element
     const acctEl = page.locator("a, div, button").filter({ hasText: /cuenta corriente|cuenta vista/i }).first();
     if (await acctEl.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await acctEl.click();
-      await delay(4000);
+      if (await acctEl.click({ timeout: 10_000 }).then(() => true, () => false)) await delay(4000);
     }
   }
 
@@ -531,15 +557,21 @@ async function paginateAccountMovements(page: Page, debugLog: string[]): Promise
   for (let i = 0; i < MAX_PAGES; i++) {
     const movements = await extractMovementsFromPage(page);
     all.push(...movements);
+    // Without a movements table, "Ver más" is a promo link on whatever page
+    // this is (the public home has one that opens the app page in a new tab).
+    if (movements.length === 0) break;
 
     // Try clicking "Siguiente" or "Ver más"
     let clicked = false;
     for (const text of ["siguiente", "ver más", "mostrar más"]) {
-      const btn = page.locator("button, a").filter({ hasText: new RegExp(text, "i") }).first();
+      const btn = page.locator("button, a:not([target='_blank'])").filter({ hasText: new RegExp(text, "i") }).first();
       if (await btn.isVisible({ timeout: 1000 }).catch(() => false)) {
         const disabled = await btn.isDisabled().catch(() => true);
         if (!disabled) {
-          await btn.click();
+          if (!(await btn.click({ timeout: 10_000 }).then(() => true, () => false))) {
+            debugLog.push(`  Pagination: could not click "${text}", stopping`);
+            break;
+          }
           await delay(2500);
           clicked = true;
           debugLog.push(`  Pagination: loaded page ${i + 2}`);
@@ -1134,11 +1166,13 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
   }
 
   let browser: Browser | undefined;
+  let debugLog: string[] = [];
 
   try {
     const session = await launchPlaywright(options);
     browser = session.browser;
-    const { page, debugLog } = session;
+    debugLog = session.debugLog;
+    const { page } = session;
 
     // Login
     const loginResult = await login(page, { rut, password, debugLog, doScreenshots, progress, retryLogin });
@@ -1154,14 +1188,14 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
       };
     }
 
-    const dashboardFailure = async (): Promise<ScrapeResult> => {
+    const dashboardFailure = async (error = FALABELLA_NO_RETRY_ERROR): Promise<ScrapeResult> => {
       const screenshot = await page.screenshot().then((b) => b.toString("base64")).catch(() => undefined);
       await logout(page);
       return {
         success: false,
         bank,
         accounts: [],
-        error: FALABELLA_NO_RETRY_ERROR,
+        error,
         screenshot,
         debug: debugLog.join("\n"),
       };
@@ -1180,6 +1214,10 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
     debugLog.push("  Phase 1: CMR (fresh dashboard)...");
     progress("Navegando a tarjeta de crédito...");
     const cmrPhase = await ensureDashboardProducts(page, debugLog, { requirePattern: /CMR/i, label: "CMR card", retryLogin });
+    if (cmrPhase !== "ready" && await isLoginIncomplete(page)) {
+      debugLog.push("  Still on the public site after login (no product card, login form or public header visible)");
+      return await dashboardFailure(FALABELLA_LOGIN_INCOMPLETE_ERROR);
+    }
     if (retryLogin === false && cmrPhase === "bank-error") return await dashboardFailure();
     const { creditCard, dashboard: cmrDashboard } = await scrapeCreditCard(page, debugLog, doScreenshots, progress, owner, retryLogin);
     if (retryLogin === false && cmrDashboard === "bank-error") return await dashboardFailure();
@@ -1234,6 +1272,7 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
       bank,
       accounts: [],
       error: `Error del scraper: ${error instanceof Error ? error.message : String(error)}`,
+      debug: debugLog.join("\n") || undefined,
     };
   } finally {
     if (browser) await browser.close().catch(() => {});
