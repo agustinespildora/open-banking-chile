@@ -129,7 +129,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tarballs=(package/*.tgz)
+          # Without ./ npm reads "package/x.tgz" as a GitHub "user/repo" spec.
+          tarballs=(./package/*.tgz)
           [[ ${#tarballs[@]} -eq 1 ]]
           npm publish "${tarballs[0]}" --tag "$DIST_TAG"
           {
