@@ -1,6 +1,7 @@
 import type { ElementHandle, Page } from "puppeteer-core";
 import type { BankMovement, BankScraper, ScrapeResult, ScraperOptions, CreditCardBalance, MovementSource } from "../types.js";
 import { MOVEMENT_SOURCE } from "../types.js";
+import { saveFailureArtifacts } from "../debug-artifacts.js";
 import { closePopups, delay, parseChileanAmount, normalizeDate, deduplicateMovements } from "../utils.js";
 import { runScraper } from "../infrastructure/scraper-runner.js";
 import type { BrowserSession } from "../infrastructure/browser.js";
@@ -11,6 +12,34 @@ const BANK_URL = "https://banco.bice.cl/personas";
 /** Where the homepage's Ingresar → Personas link sends you (`redirectAB()`). */
 export const BICE_PERSONAS_LOGIN_URL = "https://ingreso.bice.cl/personas/";
 const LOGIN_HOST_RE = /(^|\.)(login|auth)\.bice\.cl$/;
+
+/** Per-attempt wait for `app-transaction-row` on movimientos-tc. */
+export const BICE_TC_ROW_TIMEOUT_MS = 20_000;
+/** How many times to wait/reload before giving up on TC rows. */
+export const BICE_TC_ROW_ATTEMPTS = 4;
+
+export const BICE_EMPTY_SCRAPE_ERROR =
+  "Banco BICE: login OK pero no se extrajo ningún movimiento de cuenta ni tarjeta.";
+
+/** Fail closed when login worked but every product stayed empty. */
+export function isEmptyBiceScrape(input: { accountMovements: number; tcMovements: number }): boolean {
+  return input.accountMovements <= 0 && input.tcMovements <= 0;
+}
+
+/**
+ * Decide the next TC-row wait step. Prefer another wait while a skeleton/spinner
+ * is still showing; otherwise reload the TC page and wait again.
+ */
+export function nextTcRowWaitAction(input: {
+  attempt: number;
+  maxAttempts: number;
+  rowsFound: boolean;
+  skeletonVisible: boolean;
+}): "done" | "wait-more" | "reload" | "give-up" {
+  if (input.rowsFound) return "done";
+  if (input.attempt >= input.maxAttempts) return "give-up";
+  return input.skeletonVisible ? "wait-more" : "reload";
+}
 
 // ─── BICE-specific helpers ───────────────────────────────────────
 
@@ -574,6 +603,70 @@ async function clickBilledPeriod(page: Page, periodIndex: number): Promise<boole
   return clicked;
 }
 
+async function inspectTcRowState(page: Page): Promise<{ rowCount: number; skeletonVisible: boolean }> {
+  return page.evaluate(() => {
+    const rowCount = document.querySelectorAll("app-transaction-row").length;
+    const body = document.body?.innerText || "";
+    const skeletonVisible =
+      rowCount === 0 &&
+      (/cargando|loading|skeleton/i.test(body) ||
+        !!document.querySelector("[class*='skeleton'], [class*='Skeleton'], .loading, [aria-busy='true']"));
+    return { rowCount, skeletonVisible };
+  }).catch(() => ({ rowCount: 0, skeletonVisible: false }));
+}
+
+/**
+ * Wait for TC transaction rows with retries. Uses a per-attempt timeout plus
+ * conditional reload when the page looks idle (no skeleton) but still empty.
+ */
+async function waitForTcTransactionRows(page: Page, debugLog: string[]): Promise<boolean> {
+  debugLog.push("TC: Waiting for transaction data to load...");
+
+  for (let attempt = 1; attempt <= BICE_TC_ROW_ATTEMPTS; attempt++) {
+    try {
+      await page.waitForSelector("app-transaction-row", { timeout: BICE_TC_ROW_TIMEOUT_MS });
+    } catch {
+      /* fall through to state check */
+    }
+
+    const state = await inspectTcRowState(page);
+    const action = nextTcRowWaitAction({
+      attempt,
+      maxAttempts: BICE_TC_ROW_ATTEMPTS,
+      rowsFound: state.rowCount > 0,
+      skeletonVisible: state.skeletonVisible,
+    });
+
+    if (action === "done") {
+      debugLog.push(`TC: Transaction rows appeared (attempt ${attempt}, count=${state.rowCount})`);
+      return true;
+    }
+
+    debugLog.push(
+      `TC: rows not ready (attempt ${attempt}/${BICE_TC_ROW_ATTEMPTS}, skeleton=${state.skeletonVisible}) → ${action}`,
+    );
+
+    if (action === "give-up") break;
+
+    if (action === "wait-more") {
+      await delay(4000);
+      continue;
+    }
+
+    // reload: soft reload of the TC movements page, then wait again
+    await page.reload({ waitUntil: "networkidle2", timeout: 30000 }).catch(async () => {
+      await page.goto("https://portalpersonas.bice.cl/movimientos-tc", {
+        waitUntil: "networkidle2",
+        timeout: 30000,
+      }).catch(() => {});
+    });
+    await delay(2000);
+  }
+
+  debugLog.push(`TC: Transaction rows did not appear after ${BICE_TC_ROW_ATTEMPTS} attempts`);
+  return false;
+}
+
 // ─── Main scrape function ────────────────────────────────────────
 
 async function scrapeBice(session: BrowserSession, options: ScraperOptions): Promise<ScrapeResult> {
@@ -586,6 +679,8 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
   progress("Abriendo sitio del banco...");
   const loginResult = await login(page, rut, password, debugLog, doSave);
   if (!loginResult.success) {
+    const failPage = loginResult.activePage || page;
+    await saveFailureArtifacts(failPage, { bank, label: "login", debugLog });
     return { success: false, bank, accounts: [], error: loginResult.error, screenshot: loginResult.screenshot, debug: debugLog.join("\n") };
   }
 
@@ -610,6 +705,7 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
   debugLog.push("9. Navigating to movements...");
   const link = await activePage.$("a.ultimosMov");
   if (!link) {
+    await saveFailureArtifacts(activePage, { bank, label: "account-nav", debugLog });
     const ss = await activePage.screenshot({ encoding: "base64" });
     return { success: false, bank, accounts: [], error: "No se pudo navegar a movimientos", screenshot: ss as string, debug: debugLog.join("\n") };
   }
@@ -663,21 +759,17 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
   debugLog.push("TC: Starting credit card extraction...");
   progress("Extrayendo movimientos de tarjeta de crédito...");
 
+  const accountCountBeforeTc = movements.length;
   const tcNav = await navigateToTcMovements(activePage, debugLog);
   if (tcNav) {
-    // Wait for transaction data to actually render (not just skeleton)
-    debugLog.push("TC: Waiting for transaction data to load...");
-    try {
-      await activePage.waitForSelector("app-transaction-row", { timeout: 20000 });
-      debugLog.push("TC: Transaction rows appeared");
-    } catch {
-      debugLog.push("TC: Transaction rows did not appear after 20s, trying anyway...");
+    const rowsReady = await waitForTcTransactionRows(activePage, debugLog);
+    if (!rowsReady) {
+      await saveFailureArtifacts(activePage, { bank, label: "tc-rows-timeout", debugLog });
     }
-    await delay(2000);
-
+    await delay(1500);
     await doSave(activePage, "06-tc-page");
 
-    // Extract credit card balance info
+    // Extract credit card balance info (cupos can render without rows)
     const ccInfo = await extractCreditCardInfo(activePage, debugLog);
     if (ccInfo.balance) {
       creditCards = [ccInfo.balance];
@@ -696,6 +788,7 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
 
       // Switch to billed tab
       if (await clickTcTab(activePage, "Movimientos facturados")) {
+        await waitForTcTransactionRows(activePage, debugLog);
         await doSave(activePage, "06b-tc-billed");
         await delay(2000);
 
@@ -704,7 +797,8 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
             debugLog.push(`TC: Period ${i + 1} not available`);
             break;
           }
-          await delay(2000);
+          await waitForTcTransactionRows(activePage, debugLog);
+          await delay(1500);
           const billed = await extractTcMovementsFromPage(activePage, MOVEMENT_SOURCE.credit_card_billed);
           debugLog.push(`TC: Billed period ${i + 1}: ${billed.length} movements`);
           movements.push(...billed);
@@ -713,11 +807,27 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
     }
   } else {
     debugLog.push("TC: Could not navigate to credit card section");
+    await saveFailureArtifacts(activePage, { bank, label: "tc-nav", debugLog });
   }
 
   const finalMovements = deduplicateMovements(movements);
-  debugLog.push(`  Final total: ${finalMovements.length} movements (${deduplicated.length} account + ${finalMovements.length - deduplicated.length} TC)`);
+  const tcAdded = Math.max(0, finalMovements.length - accountCountBeforeTc);
+  debugLog.push(`  Final total: ${finalMovements.length} movements (${deduplicated.length} account + ${tcAdded} TC)`);
   progress(`Listo — ${finalMovements.length} movimientos totales`);
+
+  if (isEmptyBiceScrape({ accountMovements: deduplicated.length, tcMovements: tcAdded })) {
+    debugLog.push("  Fail-closed: login OK but 0 movements from account and TC");
+    await saveFailureArtifacts(activePage, { bank, label: "empty-scrape", debugLog });
+    const ss = await activePage.screenshot({ encoding: "base64", fullPage: true }).catch(() => undefined);
+    return {
+      success: false,
+      bank,
+      accounts: [],
+      error: BICE_EMPTY_SCRAPE_ERROR,
+      screenshot: ss as string | undefined,
+      debug: debugLog.join("\n"),
+    };
+  }
 
   await doSave(activePage, "07-final");
   const ss = doScreenshots ? (await activePage.screenshot({ encoding: "base64", fullPage: true })) as string : undefined;

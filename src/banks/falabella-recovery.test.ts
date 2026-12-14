@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyDashboard,
+  FALABELLA_CMR_HOP2_ATTEMPTS,
   FALABELLA_DASHBOARD_ATTEMPTS,
+  FALABELLA_EMPTY_SCRAPE_ERROR,
   FALABELLA_NO_RETRY_ERROR,
+  isEmptyFalabellaScrape,
+  looksLikeCmrOverview,
+  matchesCmrProductRowText,
   nextRecoveryAction,
   type RecoveryAction,
 } from "./falabella-recovery.js";
@@ -78,5 +83,46 @@ describe("FALABELLA_NO_RETRY_ERROR", () => {
   it("is a fixed Spanish message naming the option", () => {
     expect(FALABELLA_NO_RETRY_ERROR).toContain("retryLogin: false");
     expect(FALABELLA_NO_RETRY_ERROR).toMatch(/^Banco Falabella no cargó/);
+  });
+});
+
+describe("isEmptyFalabellaScrape", () => {
+  it("is empty only when both products yielded zero movements", () => {
+    expect(isEmptyFalabellaScrape({ accountMovements: 0, cmrMovements: 0 })).toBe(true);
+    expect(isEmptyFalabellaScrape({ accountMovements: 3, cmrMovements: 0 })).toBe(false);
+    expect(isEmptyFalabellaScrape({ accountMovements: 0, cmrMovements: 2 })).toBe(false);
+  });
+
+  it("exposes a fixed Spanish fail-closed message", () => {
+    expect(FALABELLA_EMPTY_SCRAPE_ERROR).toMatch(/^Banco Falabella: login OK/);
+  });
+});
+
+describe("matchesCmrProductRowText", () => {
+  it("accepts branded CMR product rows", () => {
+    expect(matchesCmrProductRowText("CMR Mastercard ****1234")).toBe(true);
+    expect(matchesCmrProductRowText("CMR Visa")).toBe(true);
+    expect(matchesCmrProductRowText("Tarjeta CMR")).toBe(true);
+    expect(matchesCmrProductRowText("CMR Mastercard Elite")).toBe(true);
+  });
+
+  it("rejects unrelated or empty text", () => {
+    expect(matchesCmrProductRowText("")).toBe(false);
+    expect(matchesCmrProductRowText("Cuenta Corriente")).toBe(false);
+    expect(matchesCmrProductRowText("Mastercard")).toBe(false);
+  });
+});
+
+describe("looksLikeCmrOverview", () => {
+  it("detects Mis Productos / cupo copy", () => {
+    expect(looksLikeCmrOverview("Mis Productos\nCupo de compras $1.000")).toBe(true);
+    expect(looksLikeCmrOverview("CMR\nCupo disponible")).toBe(true);
+    expect(looksLikeCmrOverview("Homepage marketing")).toBe(false);
+  });
+});
+
+describe("FALABELLA_CMR_HOP2_ATTEMPTS", () => {
+  it("retries hop-2 a few times before giving up", () => {
+    expect(FALABELLA_CMR_HOP2_ATTEMPTS).toBeGreaterThanOrEqual(2);
   });
 });

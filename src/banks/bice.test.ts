@@ -1,5 +1,14 @@
 import { describe, it, expect } from "vitest";
-import { BICE_PERSONAS_LOGIN_URL, describePage, isLoginUrl } from "./bice.js";
+import {
+  BICE_EMPTY_SCRAPE_ERROR,
+  BICE_PERSONAS_LOGIN_URL,
+  BICE_TC_ROW_ATTEMPTS,
+  BICE_TC_ROW_TIMEOUT_MS,
+  describePage,
+  isEmptyBiceScrape,
+  isLoginUrl,
+  nextTcRowWaitAction,
+} from "./bice.js";
 
 describe("BICE_PERSONAS_LOGIN_URL", () => {
   it("is the ingreso entry point, not the login host itself", () => {
@@ -33,5 +42,41 @@ describe("isLoginUrl", () => {
     expect(isLoginUrl("https://login.bice.cl.evil.com/")).toBe(false);
     expect(isLoginUrl("https://evil.com/?next=login.bice.cl")).toBe(false);
     expect(isLoginUrl("about:blank")).toBe(false);
+  });
+});
+
+describe("nextTcRowWaitAction", () => {
+  it("stops when rows are found", () => {
+    expect(
+      nextTcRowWaitAction({ attempt: 1, maxAttempts: 4, rowsFound: true, skeletonVisible: true }),
+    ).toBe("done");
+  });
+
+  it("waits longer while a skeleton is visible, otherwise reloads", () => {
+    expect(
+      nextTcRowWaitAction({ attempt: 1, maxAttempts: 4, rowsFound: false, skeletonVisible: true }),
+    ).toBe("wait-more");
+    expect(
+      nextTcRowWaitAction({ attempt: 1, maxAttempts: 4, rowsFound: false, skeletonVisible: false }),
+    ).toBe("reload");
+  });
+
+  it("gives up once attempts are exhausted", () => {
+    expect(
+      nextTcRowWaitAction({ attempt: 4, maxAttempts: 4, rowsFound: false, skeletonVisible: true }),
+    ).toBe("give-up");
+  });
+
+  it("uses a multi-attempt budget longer than a single flat 20s wait", () => {
+    expect(BICE_TC_ROW_ATTEMPTS).toBeGreaterThanOrEqual(3);
+    expect(BICE_TC_ROW_TIMEOUT_MS).toBeGreaterThanOrEqual(15_000);
+  });
+});
+
+describe("isEmptyBiceScrape", () => {
+  it("fails closed only when account and TC both yielded nothing", () => {
+    expect(isEmptyBiceScrape({ accountMovements: 0, tcMovements: 0 })).toBe(true);
+    expect(isEmptyBiceScrape({ accountMovements: 50, tcMovements: 0 })).toBe(false);
+    expect(BICE_EMPTY_SCRAPE_ERROR).toMatch(/^Banco BICE: login OK/);
   });
 });

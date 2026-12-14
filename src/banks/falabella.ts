@@ -10,10 +10,16 @@ import {
   falabellaLoginIncomplete,
   submitFalabellaLogin,
 } from "./falabella-login.js";
+import { saveFailureArtifacts } from "../debug-artifacts.js";
 import {
   classifyDashboard,
+  FALABELLA_CMR_HOP2_ATTEMPTS,
   FALABELLA_DASHBOARD_ATTEMPTS,
+  FALABELLA_EMPTY_SCRAPE_ERROR,
   FALABELLA_NO_RETRY_ERROR,
+  isEmptyFalabellaScrape,
+  looksLikeCmrOverview,
+  matchesCmrProductRowText,
   nextRecoveryAction,
   type DashboardState,
 } from "./falabella-recovery.js";
@@ -623,8 +629,12 @@ async function scrapeCreditCard(page: Page, debugLog: string[], doScreenshots: b
 
   // Hop 2: click the CMR Mastercard product row on the overview to open the
   // movements page (tabs: "Últimos movimientos" / "Movimientos facturados").
-  await ensureCmrMovementsView(page, debugLog);
+  const hop2 = await ensureCmrMovementsView(page, debugLog);
   await screenshotIfEnabled(page, "06-cmr-card", doScreenshots, debugLog);
+  if (!hop2) {
+    await saveFailureArtifacts(page, { bank: "falabella", label: "cmr-hop2", debugLog });
+    return { movements: [], creditCard, dashboard: "ready" };
+  }
 
   // Wait for the movements tables to render (light DOM on the techbank app).
   await waitForCmrContent(page, CMR_WAIT_MS);
@@ -736,35 +746,175 @@ async function cmrTablesPresent(page: Page): Promise<boolean> {
   }).catch(() => false);
 }
 
+/** Wait until the techbank overview shows product/cupo content (not a blank shell). */
+async function waitForCmrOverview(page: Page, timeoutMs: number): Promise<boolean> {
+  try {
+    await page.waitForFunction(
+      () => {
+        const text = document.body?.innerText || "";
+        const compact = text.replace(/\s+/g, " ");
+        return (
+          /mis productos/i.test(compact) ||
+          /cupo (de compras|utilizado|disponible)/i.test(compact) ||
+          (/cmr/i.test(compact) && /cupo/i.test(compact))
+        );
+      },
+      undefined,
+      { timeout: timeoutMs },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Click a visible CMR product row on the overview. Uses evaluate + the shared
+ * text matcher so brand/spacing variants survive CSS-module changes; hidden
+ * promo anchors are skipped via getBoundingClientRect / checkVisibility.
+ */
+async function clickCmrProductRow(page: Page, debugLog: string[]): Promise<boolean> {
+  const clicked = await page.evaluate(() => {
+    function isVisible(el: Element): boolean {
+      const html = el as HTMLElement;
+      if (html.checkVisibility) {
+        try {
+          if (!html.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+        } catch { /* older engines */ }
+      }
+      const r = html.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return false;
+      const style = window.getComputedStyle(html);
+      if (style.visibility === "hidden" || style.display === "none" || style.opacity === "0") return false;
+      return true;
+    }
+
+    function matches(text: string): boolean {
+      const normalized = text.replace(/\s+/g, " ").trim();
+      if (!normalized) return false;
+      if (/tarjeta\s*cmr/i.test(normalized)) return true;
+      if (/cmr\s*(mastercard|visa)/i.test(normalized)) return true;
+      if (/cmr/i.test(normalized) && /(mastercard|visa|crédito|credito)/i.test(normalized)) return true;
+      return false;
+    }
+
+    const candidates = Array.from(
+      document.querySelectorAll("a, button, tr, [role='row'], [role='link'], div, span, li"),
+    );
+    for (const el of candidates) {
+      if (!isVisible(el)) continue;
+      const text = (el as HTMLElement).innerText?.trim() || el.textContent?.trim() || "";
+      // Prefer short product-row labels over huge page sections.
+      if (text.length > 180) continue;
+      if (!matches(text)) continue;
+      (el as HTMLElement).click();
+      return text.slice(0, 80);
+    }
+    return null;
+  });
+
+  if (clicked) {
+    debugLog.push(`  [CMR] Clicked overview row: "${clicked}"`);
+    return true;
+  }
+  return false;
+}
+
+/** Fallback: open movements tabs/links if the product row never appears. */
+async function clickCmrMovementsShortcut(page: Page, debugLog: string[]): Promise<boolean> {
+  for (const pattern of [
+    /últimos\s+movimientos/i,
+    /movimientos\s+no\s+facturados/i,
+    /movimientos\s+facturados/i,
+    /^movimientos$/i,
+  ]) {
+    const link = page
+      .locator("a, button, [role='tab'], [role='link']")
+      .filter({ hasText: pattern })
+      .filter({ visible: true })
+      .first();
+    if (await link.isVisible({ timeout: 1500 }).catch(() => false)) {
+      await link.click({ force: true }).catch(() => {});
+      debugLog.push(`  [CMR] Clicked movements shortcut matching ${pattern}`);
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Hop 2 of CMR navigation: on the techbank-client "Mis Productos" overview, the
  * movements page is only reached by clicking the CMR product row. If the
  * movements tables are already present we do nothing.
  *
- * The overview contains hidden "CMR Mastercard Elite" anchors that must NOT be
- * matched, so we restrict to visible elements.
+ * Waits for overview content, retries the row click with broader visible-text
+ * matching, then tries movements-tab shortcuts before giving up.
  */
-async function ensureCmrMovementsView(page: Page, debugLog: string[]): Promise<void> {
+async function ensureCmrMovementsView(page: Page, debugLog: string[]): Promise<boolean> {
   if (await cmrTablesPresent(page)) {
     debugLog.push("  [CMR] Movements tables already present (skipping hop 2)");
-    return;
+    return true;
   }
-  const row = page
-    .locator("text=/CMR\\s*Mastercard|CMR\\s*Visa/i")
-    .filter({ visible: true })
-    .first();
 
-  if (!(await row.isVisible({ timeout: 12000 }).catch(() => false))) {
-    debugLog.push("  [CMR] CMR product row not found on overview");
-    return;
+  const overviewReady = await waitForCmrOverview(page, 15_000);
+  const bodyText = await page.locator("body").innerText().catch(() => "");
+  if (overviewReady || looksLikeCmrOverview(bodyText || "")) {
+    debugLog.push("  [CMR] Overview content detected");
+  } else {
+    debugLog.push("  [CMR] Overview content not detected yet — still trying hop 2");
   }
-  await row.scrollIntoViewIfNeeded().catch(() => {});
-  await row.click().catch(async () => {
-    await row.click({ force: true }).catch(() => {});
-  });
-  await page.waitForLoadState("networkidle").catch(() => {});
-  await delay(4000);
-  debugLog.push("  [CMR] Clicked CMR product row → movements view");
+
+  for (let attempt = 1; attempt <= FALABELLA_CMR_HOP2_ATTEMPTS; attempt++) {
+    if (await cmrTablesPresent(page)) {
+      debugLog.push(`  [CMR] Movements tables present after attempt ${attempt - 1 || 1}`);
+      return true;
+    }
+
+    // Playwright locator fallback (branded text) before evaluate click.
+    const locatorRow = page
+      .locator("a, button, tr, [role='row'], [role='link'], div")
+      .filter({ hasText: /CMR\s*(Mastercard|Visa)|Tarjeta\s*CMR/i })
+      .filter({ visible: true })
+      .first();
+
+    let clicked = false;
+    if (await locatorRow.isVisible({ timeout: 8_000 }).catch(() => false)) {
+      const label = (await locatorRow.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
+      if (!label || matchesCmrProductRowText(label) || /cmr/i.test(label)) {
+        await locatorRow.scrollIntoViewIfNeeded().catch(() => {});
+        clicked = await locatorRow.click().then(() => true, async () =>
+          locatorRow.click({ force: true }).then(() => true, () => false),
+        );
+        if (clicked) debugLog.push(`  [CMR] Clicked locator row (attempt ${attempt}): "${label.slice(0, 80)}"`);
+      }
+    }
+
+    if (!clicked) {
+      clicked = await clickCmrProductRow(page, debugLog);
+    }
+
+    if (!clicked) {
+      clicked = await clickCmrMovementsShortcut(page, debugLog);
+    }
+
+    if (!clicked) {
+      debugLog.push(`  [CMR] Hop 2 attempt ${attempt}: no clickable CMR row/shortcut`);
+      await delay(2000);
+      continue;
+    }
+
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await delay(3000);
+    await waitForCmrContent(page, 12_000);
+    if (await cmrTablesPresent(page)) {
+      debugLog.push("  [CMR] Clicked CMR product row → movements view");
+      return true;
+    }
+    debugLog.push(`  [CMR] Hop 2 attempt ${attempt}: click landed but tables missing`);
+  }
+
+  debugLog.push("  [CMR] CMR product row not found on overview");
+  return false;
 }
 
 async function extractCupos(page: Page, debugLog: string[]): Promise<Partial<CreditCardBalance> | null> {
@@ -1141,6 +1291,41 @@ async function paginateCmrMovements(page: Page, source: MovementSource, debugLog
 
 // ─── Main scrape function ────────────────────────────────────────
 
+/**
+ * Return to the authenticated www dashboard by URL (never history.back).
+ * Reloads once if product cards are still missing after the first navigation.
+ */
+async function recoverFalabellaDashboard(
+  page: Page,
+  dashboardUrl: string,
+  debugLog: string[],
+  retryLogin?: boolean,
+): Promise<void> {
+  const go = async (reason: string) => {
+    debugLog.push(`  Dashboard recovery: ${reason} → ${dashboardUrl}`);
+    await page.goto(dashboardUrl, { waitUntil: "domcontentloaded" }).catch(() => {});
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await delay(2000);
+    try {
+      const closeBtn = page.getByRole("button", { name: "cerrar", exact: true });
+      if (await closeBtn.isVisible({ timeout: 2000 }).catch(() => false)) await closeBtn.click();
+    } catch { /* no popup */ }
+    await dismissOverlays(page, debugLog);
+  };
+
+  await go("goto");
+  if (retryLogin === false) return;
+
+  const anyVisible = await anyDashboardCard(page).isVisible({ timeout: 5000 }).catch(() => false);
+  if (!anyVisible) {
+    await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await delay(3000);
+    await dismissOverlays(page, debugLog);
+    debugLog.push("  Dashboard recovery: reloaded after empty product strip");
+  }
+}
+
 async function logout(page: Page): Promise<void> {
   try {
     await page.evaluate(() => {
@@ -1177,6 +1362,7 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
     // Login
     const loginResult = await login(page, { rut, password, debugLog, doScreenshots, progress, retryLogin });
     if (!loginResult.success) {
+      await saveFailureArtifacts(page, { bank, label: "login", debugLog });
       if (loginResult.error === FALABELLA_NO_RETRY_ERROR) await logout(page);
       return {
         success: false,
@@ -1188,7 +1374,11 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
       };
     }
 
-    const dashboardFailure = async (error = FALABELLA_NO_RETRY_ERROR): Promise<ScrapeResult> => {
+    const dashboardFailure = async (
+      error = FALABELLA_NO_RETRY_ERROR,
+      label = "dashboard",
+    ): Promise<ScrapeResult> => {
+      await saveFailureArtifacts(page, { bank, label, debugLog });
       const screenshot = await page.screenshot().then((b) => b.toString("base64")).catch(() => undefined);
       await logout(page);
       return {
@@ -1201,46 +1391,30 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
       };
     };
 
+    /** Capture the authenticated www dashboard URL before leaving for products. */
     const dashboardUrl = page.url();
     await screenshotIfEnabled(page, "04-post-login", doScreenshots, debugLog);
 
     // Dismiss modal before any product navigation.
     await dismissOverlays(page, debugLog);
 
-    // Phase 1: CMR credit card — scrape while the post-login dashboard is fresh.
-    // After account scraping, page.goto(dashboardUrl) often re-renders only
-    // Cuenta Corriente and the CMR card stays missing (see debug:
-    // "[CMR] No CMR card found on dashboard").
-    debugLog.push("  Phase 1: CMR (fresh dashboard)...");
-    progress("Navegando a tarjeta de crédito...");
-    const cmrPhase = await ensureDashboardProducts(page, debugLog, { requirePattern: /CMR/i, label: "CMR card", retryLogin });
-    if (cmrPhase !== "ready" && await isLoginIncomplete(page)) {
-      debugLog.push("  Still on the public site after login (no product card, login form or public header visible)");
-      return await dashboardFailure(FALABELLA_LOGIN_INCOMPLETE_ERROR);
-    }
-    if (retryLogin === false && cmrPhase === "bank-error") return await dashboardFailure();
-    const { creditCard, dashboard: cmrDashboard } = await scrapeCreditCard(page, debugLog, doScreenshots, progress, owner, retryLogin);
-    if (retryLogin === false && cmrDashboard === "bank-error") return await dashboardFailure();
-
-    // Phase 2: Account movements — return to dashboard for Cuenta Corriente.
-    debugLog.push("  Navigating back to dashboard for cuenta...");
+    // Phase 1: Cuenta Corriente while the post-login dashboard is fresh.
+    // Cloud runs were losing cuenta entirely when CMR hop-2 failed first and
+    // the dashboard failed to re-render Cuenta Corriente afterward.
+    debugLog.push("  Phase 1: Cuenta Corriente (fresh dashboard)...");
     progress("Buscando cartola de cuenta...");
-    await page.goto(dashboardUrl, { waitUntil: "domcontentloaded" }).catch(() => {});
-    await page.waitForLoadState("networkidle").catch(() => {});
-    await delay(2000);
-
-    try {
-      const closeBtn = page.getByRole("button", { name: "cerrar", exact: true });
-      if (await closeBtn.isVisible({ timeout: 2000 }).catch(() => false)) await closeBtn.click();
-    } catch { /* no popup */ }
-
-    await dismissOverlays(page, debugLog);
     const accountPhase = await ensureDashboardProducts(page, debugLog, {
       requirePattern: /Cuenta Corriente|cuenta corriente/i,
       label: "Cuenta Corriente card",
       retryLogin,
     });
-    if (retryLogin === false && accountPhase === "bank-error") return await dashboardFailure();
+    if (accountPhase !== "ready" && await isLoginIncomplete(page)) {
+      debugLog.push("  Still on the public site after login (no product card, login form or public header visible)");
+      return await dashboardFailure(FALABELLA_LOGIN_INCOMPLETE_ERROR, "login-incomplete");
+    }
+    if (retryLogin === false && accountPhase === "bank-error") {
+      return await dashboardFailure(FALABELLA_NO_RETRY_ERROR, "cuenta-dashboard");
+    }
 
     const { movements: accountMovements, balance } = await scrapeAccountMovements(
       page,
@@ -1249,9 +1423,48 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
       progress,
     );
 
-    const totalMov = accountMovements.length + (creditCard.movements?.length ?? 0);
-    debugLog.push(`12. Total: ${accountMovements.length} account + ${creditCard.movements?.length ?? 0} TC = ${totalMov}`);
+    // Phase 2: CMR — return to the dashboard by URL (not history.back).
+    debugLog.push("  Navigating to dashboard URL for CMR...");
+    progress("Navegando a tarjeta de crédito...");
+    await recoverFalabellaDashboard(page, dashboardUrl, debugLog, retryLogin);
+
+    const cmrPhase = await ensureDashboardProducts(page, debugLog, {
+      requirePattern: /CMR/i,
+      label: "CMR card",
+      retryLogin,
+    });
+    if (retryLogin === false && cmrPhase === "bank-error") {
+      // Keep cuenta results — do not wipe a successful account scrape.
+      debugLog.push("  CMR dashboard bank-error with retryLogin: false — returning cuenta only");
+    }
+
+    let creditCard: CreditCardBalance = { label: "CMR" };
+    if (cmrPhase === "ready" || cmrPhase === "product-absent") {
+      // product-absent: scrapeCreditCard will log and return empty CMR.
+      const cmrResult = await scrapeCreditCard(page, debugLog, doScreenshots, progress, owner, retryLogin);
+      creditCard = cmrResult.creditCard;
+      if (retryLogin === false && cmrResult.dashboard === "bank-error" && accountMovements.length === 0) {
+        return await dashboardFailure(FALABELLA_NO_RETRY_ERROR, "cmr-dashboard");
+      }
+    } else if (accountMovements.length === 0) {
+      return await dashboardFailure(
+        retryLogin === false ? FALABELLA_NO_RETRY_ERROR : "Banco Falabella no mostró productos CMR tras volver al dashboard.",
+        "cmr-dashboard",
+      );
+    } else {
+      debugLog.push("  CMR dashboard not ready — keeping cuenta movements");
+      await saveFailureArtifacts(page, { bank, label: "cmr-dashboard-miss", debugLog });
+    }
+
+    const cmrCount = creditCard.movements?.length ?? 0;
+    const totalMov = accountMovements.length + cmrCount;
+    debugLog.push(`12. Total: ${accountMovements.length} account + ${cmrCount} TC = ${totalMov}`);
     progress(`Listo — ${totalMov} movimientos totales`);
+
+    if (isEmptyFalabellaScrape({ accountMovements: accountMovements.length, cmrMovements: cmrCount })) {
+      debugLog.push("  Fail-closed: login OK but 0 movements from cuenta and CMR");
+      return await dashboardFailure(FALABELLA_EMPTY_SCRAPE_ERROR, "empty-scrape");
+    }
 
     await screenshotIfEnabled(page, "08-final", doScreenshots, debugLog);
     const ss = doScreenshots ? (await page.screenshot({ fullPage: true })).toString("base64") : undefined;
