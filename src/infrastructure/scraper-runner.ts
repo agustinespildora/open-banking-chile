@@ -1,3 +1,4 @@
+import { saveFailureArtifacts } from "../debug-artifacts.js";
 import type { ScrapeResult, ScraperOptions } from "../types.js";
 import { logout } from "../utils.js";
 import { launchBrowser, type BrowserOptions, type BrowserSession } from "./browser.js";
@@ -43,6 +44,13 @@ export async function runScraper(
 
     return await scrapeFn(session, options);
   } catch (error) {
+    if (session?.page) {
+      await saveFailureArtifacts(session.page, {
+        bank: bankId,
+        label: "uncaught",
+        debugLog: session.debugLog,
+      });
+    }
     return {
       success: false,
       bank: bankId,
