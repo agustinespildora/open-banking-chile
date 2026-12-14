@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   excludeLoanCalculator,
+  falabellaDrawerConfigsReady,
+  falabellaLoginBounced,
   falabellaLoginIncomplete,
+  FALABELLA_LOGIN_CONFIGS_ERROR,
   FALABELLA_LOGIN_INCOMPLETE_ERROR,
   FALABELLA_LOGIN_SELECTORS,
+  fiberHasFalabellaLoginConfig,
   formatFalabellaLoginRut,
+  isFalabellaLoginConfig,
   resolveFalabellaLoginSurface,
 } from "./falabella-login.js";
 
@@ -114,5 +119,48 @@ describe("falabellaLoginIncomplete", () => {
 
   it("uses a fixed error with no page text", () => {
     expect(FALABELLA_LOGIN_INCOMPLETE_ERROR).toMatch(/^Banco Falabella no completó el login/);
+  });
+});
+
+describe("falabella login configs", () => {
+  it("recognizes the hydrated config object and its JSON string", () => {
+    expect(isFalabellaLoginConfig({ datadog: { site: "datadoghq.com" } })).toBe(true);
+    expect(isFalabellaLoginConfig('{"keys-flagr":true,"last_digit_rollout":"0"}')).toBe(true);
+    expect(isFalabellaLoginConfig({ document: "1", pass: "123456" })).toBe(false);
+    expect(isFalabellaLoginConfig(null)).toBe(false);
+    expect(isFalabellaLoginConfig("not-json")).toBe(false);
+  });
+
+  it("finds the config hook above the drawer form and ignores field state", () => {
+    const fields = { memoizedState: { document: "1", pass: "123456" }, next: null };
+    expect(fiberHasFalabellaLoginConfig({ memoizedState: fields, return: null })).toBe(false);
+    const hydrated = {
+      memoizedState: { memoizedState: { document: "", pass: "" }, next: null },
+      return: {
+        memoizedState: {
+          memoizedState: { "keys-flagr": {}, datadog: {}, last_digit_rollout: "1" },
+          next: null,
+        },
+        return: null,
+      },
+    };
+    expect(fiberHasFalabellaLoginConfig(hydrated)).toBe(true);
+  });
+
+  it("treats an errorMessage query as a bounced login, not a closed drawer", () => {
+    expect(falabellaLoginBounced("https://www.bancofalabella.cl/?errorMessage=UNKNOWN_ERROR")).toBe(true);
+    expect(falabellaLoginBounced("https://www.bancofalabella.cl/dashboard")).toBe(false);
+    expect(FALABELLA_LOGIN_CONFIGS_ERROR).toMatch(/errorMessage/);
+  });
+
+  it("keeps the in-page wait self-contained so Playwright can serialize it", () => {
+    const src = falabellaDrawerConfigsReady.toString();
+    expect(src).toContain("__reactFiber");
+    expect(src).toContain("DrawerFormLogin");
+    expect(src).toContain("datadog");
+    expect(src).toContain("keys-flagr");
+    expect(src).toContain("last_digit_rollout");
+    expect(src).not.toContain("isFalabellaLoginConfig");
+    expect(src).not.toContain("fiberHasFalabellaLoginConfig");
   });
 });

@@ -57,6 +57,90 @@ export function falabellaLoginIncomplete(input: {
 export const FALABELLA_LOGIN_INCOMPLETE_ERROR =
   "Banco Falabella no completó el login: la página sigue en el sitio público.";
 
+/**
+ * The drawer submit handler bails out with
+ * `/?errorMessage=UNKNOWN_ERROR` when its config store is still empty
+ * ("store de configuraciones sin hidratar"). The Ingresar button enables
+ * from a valid RUT and a 6-digit clave alone, so a click before that store
+ * hydrates reloads the public homepage and looks like the form closed.
+ */
+export const FALABELLA_LOGIN_CONFIGS_ERROR =
+  "Banco Falabella no completó el login: el sitio recargó la portada con errorMessage (configuraciones de login sin hidratar).";
+
+/** True when the public site bounced the login back onto `/?errorMessage=…`. */
+export function falabellaLoginBounced(url: string): boolean {
+  return /[?&]errorMessage=/.test(url);
+}
+
+/**
+ * The hydrated login-config object (or its JSON string) always carries one of
+ * these CMS keys. Field validation does not.
+ */
+export function isFalabellaLoginConfig(value: unknown): boolean {
+  let current = value;
+  if (typeof current === "string") {
+    try {
+      current = JSON.parse(current) as unknown;
+    } catch {
+      return false;
+    }
+  }
+  if (!current || typeof current !== "object") return false;
+  return "datadog" in current || "keys-flagr" in current || "last_digit_rollout" in current;
+}
+
+type FalabellaFiberHook = { memoizedState?: unknown; next?: FalabellaFiberHook | null };
+type FalabellaFiber = { memoizedState?: FalabellaFiberHook | null; return?: FalabellaFiber | null };
+
+/** Walk a React fiber from the drawer form until the config hook is populated. */
+export function fiberHasFalabellaLoginConfig(fiber: FalabellaFiber | null | undefined): boolean {
+  let current = fiber ?? null;
+  for (let depth = 0; depth < 30 && current; depth += 1) {
+    let hook = current.memoizedState ?? null;
+    for (let steps = 0; steps < 30 && hook; steps += 1) {
+      if (isFalabellaLoginConfig(hook.memoizedState)) return true;
+      hook = hook.next ?? null;
+    }
+    current = current.return ?? null;
+  }
+  return false;
+}
+
+/**
+ * In-page predicate. Self-contained so Playwright can serialize it: the
+ * submit closure reads configs from the render that created it, and the
+ * button can already be enabled on an earlier render.
+ */
+export function falabellaDrawerConfigsReady(): boolean {
+  const isConfig = (value: unknown): boolean => {
+    let current = value;
+    if (typeof current === "string") {
+      try {
+        current = JSON.parse(current) as unknown;
+      } catch {
+        return false;
+      }
+    }
+    if (!current || typeof current !== "object") return false;
+    return "datadog" in current || "keys-flagr" in current || "last_digit_rollout" in current;
+  };
+
+  const form = document.querySelector('form[class*="DrawerFormLogin"]');
+  if (!form) return false;
+  const fiberKey = Object.keys(form).find((key) => key.startsWith("__reactFiber"));
+  if (!fiberKey) return false;
+  let fiber = (form as unknown as Record<string, FalabellaFiber | undefined>)[fiberKey] ?? null;
+  for (let depth = 0; depth < 30 && fiber; depth += 1) {
+    let hook = fiber.memoizedState ?? null;
+    for (let steps = 0; steps < 30 && hook; steps += 1) {
+      if (isConfig(hook.memoizedState)) return true;
+      hook = hook.next ?? null;
+    }
+    fiber = fiber.return ?? null;
+  }
+  return false;
+}
+
 /** RUT as `12345678-9` (max 10 chars on the new field). Dots and spaces stripped. */
 export function formatFalabellaLoginRut(rut: string): string {
   const noDots = rut.trim().replace(/[.\s]/g, "");
@@ -223,6 +307,17 @@ export async function submitFalabellaDrawerLogin(
       },
       FALABELLA_LOGIN_SELECTORS.submit,
       { timeout: 8_000 },
+    );
+  }
+
+  debugLog.push("[LOGIN] Waiting for login configs to hydrate");
+  const configsReady = await page
+    .waitForFunction(falabellaDrawerConfigsReady, { timeout: 20_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!configsReady) {
+    throw new Error(
+      "Las configuraciones de login no hidrataron; no se envía el formulario (eso recarga la portada con errorMessage).",
     );
   }
 
