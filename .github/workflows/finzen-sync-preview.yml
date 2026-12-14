@@ -1,0 +1,210 @@
+name: Finzen sync preview (PR)
+
+# Manually triggered PR check: dispatches Finzen's finzen-sync-preview.yml with
+# scraper_ref = PR head SHA, waits for the run, posts a sticky PR comment, and
+# reports a real check run (success/failure) on that commit.
+#
+# Triggers:
+#   - PR comment: `/sync falabella`, `/sync bice`, `/sync falabella bice`, `/sync all`
+#     (optional scope: `/sync falabella 2026-12`)
+#   - workflow_dispatch with pull request number
+#
+# Never blocks merge by default (companion placeholder is always neutral).
+# Bank credentials stay in Finzen — this repo only needs FINZEN_DISPATCH_TOKEN.
+# Refuses outsider fork PRs. Comment trigger: OWNER / MEMBER / COLLABORATOR only.
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number on this fork
+        required: true
+        type: string
+      banks:
+        description: Bank ID(s), comma/space separated, or "all"
+        required: true
+        default: all
+        type: string
+      year:
+        description: Four-digit year (empty = current America/Santiago)
+        required: false
+        type: string
+      month:
+        description: Month 1-12 (empty = current America/Santiago)
+        required: false
+        type: string
+      dry_run:
+        description: Pass dry_run=true to Finzen (insert-only when false)
+        required: true
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: finzen-sync-preview-pr-${{ github.event.issue.number || inputs.pr_number }}
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    if: |
+      (github.event_name == 'workflow_dispatch') ||
+      (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        startsWith(github.event.comment.body, '/sync') &&
+        (github.event.comment.author_association == 'OWNER' ||
+         github.event.comment.author_association == 'MEMBER' ||
+         github.event.comment.author_association == 'COLLABORATOR')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+      issues: write
+    env:
+      FINZEN_REPO: ${{ vars.FINZEN_REPO || 'agustinespildora/finzen' }}
+      FINZEN_WORKFLOW: ${{ vars.FINZEN_WORKFLOW || 'finzen-sync-preview.yml' }}
+      FINZEN_WORKFLOW_REF: ${{ vars.FINZEN_WORKFLOW_REF || 'main' }}
+      FINZEN_DISPATCH_TOKEN: ${{ secrets.FINZEN_DISPATCH_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    steps:
+      - name: Check out scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/finzen-sync-preview.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Require FINZEN_DISPATCH_TOKEN
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${FINZEN_DISPATCH_TOKEN:-}" ]]; then
+            echo "::error::Add repo secret FINZEN_DISPATCH_TOKEN (fine-grained PAT with Actions read/write on Finzen). See docs/finzen-sync-preview.md"
+            exit 1
+          fi
+
+      - name: Resolve PR, banks, and scope
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          COMMENT_BODY: ${{ github.event.comment.body || '' }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || '' }}
+          INPUT_PR: ${{ inputs.pr_number || '' }}
+          INPUT_BANKS: ${{ inputs.banks || '' }}
+          INPUT_YEAR: ${{ inputs.year || '' }}
+          INPUT_MONTH: ${{ inputs.month || '' }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run || 'true' }}
+        run: |
+          set -euo pipefail
+          SCRIPT=".github/scripts/finzen-sync-preview.mjs"
+
+          if [[ "$EVENT_NAME" == "issue_comment" ]]; then
+            PR_NUMBER="$ISSUE_NUMBER"
+            parse=$(node "$SCRIPT" parse-comment "$COMMENT_BODY")
+            echo "parse=$parse"
+            echo "$parse" | node -e '
+              const fs = require("fs");
+              const j = JSON.parse(fs.readFileSync(0, "utf8"));
+              if (!j.ok) process.exit(2);
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, `banks=${j.banks}\nyear=${j.year}\nmonth=${j.month}\n`);
+            '
+            echo "dry_run=true" >> "$GITHUB_OUTPUT"
+          else
+            PR_NUMBER="$INPUT_PR"
+            banks_norm=$(INPUT_BANKS="$INPUT_BANKS" node -e '
+              const allowed = new Set(["falabella","bice","santander","bchile","edwards","scotiabank","bci","itau","bestado"]);
+              const raw = (process.env.INPUT_BANKS || "all").trim().toLowerCase();
+              if (!raw || raw === "all") { console.log("all"); process.exit(0); }
+              const parts = raw.split(/[,\s]+/).filter(Boolean);
+              for (const p of parts) if (!allowed.has(p)) { console.error("bad bank "+p); process.exit(1); }
+              console.log([...new Set(parts)].join(","));
+            ')
+            echo "banks=$banks_norm" >> "$GITHUB_OUTPUT"
+            if [[ -n "$INPUT_YEAR" && -n "$INPUT_MONTH" ]]; then
+              echo "year=$INPUT_YEAR" >> "$GITHUB_OUTPUT"
+              echo "month=$INPUT_MONTH" >> "$GITHUB_OUTPUT"
+            else
+              node "$SCRIPT" default-scope
+            fi
+            echo "dry_run=$INPUT_DRY_RUN" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "PR_NUMBER=$PR_NUMBER" >> "$GITHUB_ENV"
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          node "$SCRIPT" resolve-pr --pr "$PR_NUMBER"
+
+      - name: React to triggering comment
+        if: github.event_name == 'issue_comment'
+        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799c252 # v7.0.1
+        with:
+          script: |
+            await github.rest.reactions.createForIssueComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              content: "rocket",
+            });
+
+      - name: Start check run on PR head
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          node .github/scripts/finzen-sync-preview.mjs start-check \
+            --sha "${{ steps.meta.outputs.head_sha }}" \
+            --title "Finzen sync preview running…" \
+            --summary "Banks: ${{ steps.meta.outputs.banks }} · scope ${{ steps.meta.outputs.year }}-${{ steps.meta.outputs.month }} · dry_run=${{ steps.meta.outputs.dry_run }}"
+
+      - name: Dispatch Finzen, wait, sticky comment, complete check
+        id: pipeline
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/finzen-preview"
+          mkdir -p "$out"
+          node .github/scripts/finzen-sync-preview.mjs pipeline \
+            --pr "$PR_NUMBER" \
+            --sha "${{ steps.meta.outputs.head_sha }}" \
+            --banks "${{ steps.meta.outputs.banks }}" \
+            --year "${{ steps.meta.outputs.year }}" \
+            --month "${{ steps.meta.outputs.month }}" \
+            --dry-run "${{ steps.meta.outputs.dry_run }}" \
+            --out "$out" \
+            --check-id "${{ steps.check.outputs.check_id }}"
+
+      - name: Mark check failed on setup error
+        # Only when the pipeline never completed the check itself.
+        if: failure() && steps.check.outputs.check_id != '' && steps.pipeline.conclusion != 'success' && steps.pipeline.conclusion != 'failure'
+        shell: bash
+        env:
+          CHECK_ID: ${{ steps.check.outputs.check_id }}
+          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          curl -sS -X PATCH \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/check-runs/${CHECK_ID}" \
+            -d "$(node -e '
+              const sha = process.env.HEAD_SHA;
+              console.log(JSON.stringify({
+                name: "finzen-sync-preview",
+                head_sha: sha,
+                status: "completed",
+                conclusion: "failure",
+                output: {
+                  title: "Finzen sync preview setup/dispatch failed",
+                  summary: "See the fork Actions run log. Common causes: missing FINZEN_DISPATCH_TOKEN, Finzen PR #106 (scraper_ref) not merged, or FINZEN_WORKFLOW_REF pointing at a branch without scraper_ref.",
+                },
+              }));
+            ')" >/dev/null || true

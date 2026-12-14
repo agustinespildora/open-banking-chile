@@ -410,6 +410,19 @@ interface BankScraper {
 }
 ```
 
+## Finzen sync preview (manual PR check)
+
+On PRs in this fork you can run Finzen’s cloud sync against the PR head **without
+publishing to npm** and without storing bank secrets here.
+
+- Placeholder check `finzen-sync-preview (manual)` is always **neutral** (does not block merge).
+- Comment `/sync falabella`, `/sync bice`, `/sync falabella bice`, or `/sync all` (collaborators only),
+  or run **Actions → Finzen sync preview (PR)**.
+- Results: sticky PR comment + real `finzen-sync-preview` check on the head commit.
+
+One-time setup (PAT + `FINZEN_DISPATCH_TOKEN`) and the full loop:
+[`docs/finzen-sync-preview.md`](docs/finzen-sync-preview.md).
+
 ## Automatización (cron)
 
 ```bash

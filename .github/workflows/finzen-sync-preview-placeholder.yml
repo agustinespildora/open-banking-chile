@@ -1,0 +1,34 @@
+name: finzen-sync-preview (manual)
+
+# Always-green placeholder on same-repo PRs. Not a required check — it never
+# blocks merge. Comment `/sync <banks>` (or run Finzen sync preview (PR)) to
+# execute a real preview against the PR head; that posts check `finzen-sync-preview`.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+jobs:
+  placeholder:
+    # Outsider fork PRs must never get even the placeholder (no sync path).
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Manual-only note
+        run: |
+          cat <<'EOF'
+          This check is a placeholder and always passes.
+          It must not be required for merge.
+
+          To run a real Finzen cloud sync against this PR head
+          (bank secrets stay in Finzen):
+
+            • Comment: /sync falabella   or /sync bice   or /sync falabella bice   or /sync all
+            • Or: Actions → Finzen sync preview (PR) → Run workflow
+
+          Results: sticky PR comment + check run "finzen-sync-preview" on this commit.
+          Setup: docs/finzen-sync-preview.md
+          EOF
