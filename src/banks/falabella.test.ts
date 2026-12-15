@@ -7,7 +7,9 @@ import {
   FALABELLA_LOGIN_CONFIGS_ERROR,
   FALABELLA_LOGIN_INCOMPLETE_ERROR,
   FALABELLA_LOGIN_SELECTORS,
+  falabellaLoginErrorCode,
   fiberHasFalabellaLoginConfig,
+  formOwnerHasFalabellaLoginConfig,
   formatFalabellaLoginRut,
   isFalabellaLoginConfig,
   resolveFalabellaLoginSurface,
@@ -123,33 +125,67 @@ describe("falabellaLoginIncomplete", () => {
 });
 
 describe("falabella login configs", () => {
-  it("recognizes the hydrated config object and its JSON string", () => {
-    expect(isFalabellaLoginConfig({ datadog: { site: "datadoghq.com" } })).toBe(true);
+  it("recognizes the login store, not the env config that only has datadog", () => {
+    expect(isFalabellaLoginConfig({ datadog: { applicationId: "env" }, analytics: {} })).toBe(false);
+    expect(isFalabellaLoginConfig({ "keys-flagr": "a", last_digit_rollout: "['0']" })).toBe(true);
     expect(isFalabellaLoginConfig('{"keys-flagr":true,"last_digit_rollout":"0"}')).toBe(true);
+    expect(isFalabellaLoginConfig({ configs: { "keys-flagr": "a", last_digit_rollout: "[]" } })).toBe(true);
+    expect(isFalabellaLoginConfig({ configs: null })).toBe(false);
     expect(isFalabellaLoginConfig({ document: "1", pass: "123456" })).toBe(false);
     expect(isFalabellaLoginConfig(null)).toBe(false);
     expect(isFalabellaLoginConfig("not-json")).toBe(false);
   });
 
-  it("finds the config hook above the drawer form and ignores field state", () => {
+  it("reads the login store on the form component and ignores an ancestor CMS payload", () => {
     const fields = { memoizedState: { document: "1", pass: "123456" }, next: null };
     expect(fiberHasFalabellaLoginConfig({ memoizedState: fields, return: null })).toBe(false);
-    const hydrated = {
-      memoizedState: { memoizedState: { document: "", pass: "" }, next: null },
+    const loginStore = {
+      memoizedState: { "keys-flagr": "a", last_digit_rollout: "['0']" },
+      next: null,
+    };
+    const ancestorOnly = {
+      type: "form",
+      memoizedState: fields,
       return: {
-        memoizedState: {
-          memoizedState: { "keys-flagr": {}, datadog: {}, last_digit_rollout: "1" },
-          next: null,
-        },
+        memoizedState: { memoizedState: loginStore.memoizedState, next: null },
         return: null,
       },
     };
-    expect(fiberHasFalabellaLoginConfig(hydrated)).toBe(true);
+    expect(fiberHasFalabellaLoginConfig(ancestorOnly)).toBe(false);
+    expect(formOwnerHasFalabellaLoginConfig(ancestorOnly)).toBe(false);
+
+    function DrawerFormLogin() {}
+    const ownerReady = {
+      type: "form",
+      memoizedState: null,
+      return: {
+        type: "div",
+        memoizedState: null,
+        return: {
+          type: DrawerFormLogin,
+          memoizedState: {
+            memoizedState: { datadog: { applicationId: "env" } },
+            next: loginStore,
+          },
+          return: {
+            memoizedState: { memoizedState: loginStore.memoizedState, next: null },
+            return: null,
+          },
+        },
+      },
+    };
+    expect(formOwnerHasFalabellaLoginConfig(ownerReady)).toBe(true);
+    expect(formOwnerHasFalabellaLoginConfig({ type: "form", return: null })).toBe(false);
   });
 
   it("treats an errorMessage query as a bounced login, not a closed drawer", () => {
     expect(falabellaLoginBounced("https://www.bancofalabella.cl/?errorMessage=UNKNOWN_ERROR")).toBe(true);
     expect(falabellaLoginBounced("https://www.bancofalabella.cl/dashboard")).toBe(false);
+    expect(falabellaLoginErrorCode("https://www.bancofalabella.cl/?errorMessage=UNKNOWN_ERROR")).toBe("UNKNOWN_ERROR");
+    expect(falabellaLoginErrorCode("https://www.bancofalabella.cl/?errorMessage=USER_OR_PASSWORD_NOT_VALID&x=1")).toBe(
+      "USER_OR_PASSWORD_NOT_VALID",
+    );
+    expect(falabellaLoginErrorCode("https://www.bancofalabella.cl/dashboard")).toBe(null);
     expect(FALABELLA_LOGIN_CONFIGS_ERROR).toMatch(/errorMessage/);
   });
 
@@ -157,10 +193,12 @@ describe("falabella login configs", () => {
     const src = falabellaDrawerConfigsReady.toString();
     expect(src).toContain("__reactFiber");
     expect(src).toContain("DrawerFormLogin");
-    expect(src).toContain("datadog");
     expect(src).toContain("keys-flagr");
     expect(src).toContain("last_digit_rollout");
+    expect(src).toContain('typeof fiber.type === "function"');
+    expect(src).not.toContain('"datadog" in');
     expect(src).not.toContain("isFalabellaLoginConfig");
     expect(src).not.toContain("fiberHasFalabellaLoginConfig");
+    expect(src).not.toContain("formOwnerHasFalabellaLoginConfig");
   });
 });

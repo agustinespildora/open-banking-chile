@@ -9,6 +9,7 @@ import {
   FALABELLA_LOGIN_INCOMPLETE_ERROR,
   FALABELLA_LOGIN_SELECTORS,
   falabellaLoginBounced,
+  falabellaLoginErrorCode,
   falabellaLoginIncomplete,
   submitFalabellaLogin,
 } from "./falabella-login.js";
@@ -175,7 +176,12 @@ async function login(
   }
 
   if (falabellaLoginBounced(page.url())) {
-    debugLog.push("  Homepage reloaded with errorMessage (login configs were not ready at submit)");
+    const code = falabellaLoginErrorCode(page.url());
+    debugLog.push(
+      code
+        ? `  Homepage reloaded with errorMessage=${code} (login configs were not ready at submit)`
+        : "  Homepage reloaded with errorMessage (login configs were not ready at submit)",
+    );
     if (loginAttempt < 2) {
       debugLog.push("  Retrying login once");
       return login(page, { ...opts, loginAttempt: loginAttempt + 1 });

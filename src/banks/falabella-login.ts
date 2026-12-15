@@ -73,8 +73,10 @@ export function falabellaLoginBounced(url: string): boolean {
 }
 
 /**
- * The hydrated login-config object (or its JSON string) always carries one of
- * these CMS keys. Field validation does not.
+ * The login store (or its JSON string) carries `keys-flagr` or
+ * `last_digit_rollout`. The public env config also has `datadog` and is on
+ * the fiber before that store hydrates, so `datadog` alone is not enough.
+ * A zustand snapshot shaped `{ configs }` counts when `configs` is that store.
  */
 export function isFalabellaLoginConfig(value: unknown): boolean {
   let current = value;
@@ -86,21 +88,39 @@ export function isFalabellaLoginConfig(value: unknown): boolean {
     }
   }
   if (!current || typeof current !== "object") return false;
-  return "datadog" in current || "keys-flagr" in current || "last_digit_rollout" in current;
+  if ("configs" in current) {
+    return isFalabellaLoginConfig((current as { configs: unknown }).configs);
+  }
+  return "keys-flagr" in current || "last_digit_rollout" in current;
 }
 
 type FalabellaFiberHook = { memoizedState?: unknown; next?: FalabellaFiberHook | null };
-type FalabellaFiber = { memoizedState?: FalabellaFiberHook | null; return?: FalabellaFiber | null };
+type FalabellaFiber = {
+  type?: unknown;
+  memoizedState?: FalabellaFiberHook | null;
+  return?: FalabellaFiber | null;
+};
 
-/** Walk a React fiber from the drawer form until the config hook is populated. */
+/** Hooks on this fiber only. Ancestor CMS state is not the store the submit closure reads. */
 export function fiberHasFalabellaLoginConfig(fiber: FalabellaFiber | null | undefined): boolean {
+  let hook = fiber?.memoizedState ?? null;
+  for (let steps = 0; steps < 30 && hook; steps += 1) {
+    if (isFalabellaLoginConfig(hook.memoizedState)) return true;
+    hook = hook.next ?? null;
+  }
+  return false;
+}
+
+/**
+ * From the `<form>` host fiber, climb to the function component that rendered
+ * it and read only that component's hooks. The layout above already holds the
+ * CMS payload via `use(configsPromise)` before `setConfigs` copies it into the
+ * store `DrawerFormLogin` closes over.
+ */
+export function formOwnerHasFalabellaLoginConfig(fiber: FalabellaFiber | null | undefined): boolean {
   let current = fiber ?? null;
-  for (let depth = 0; depth < 30 && current; depth += 1) {
-    let hook = current.memoizedState ?? null;
-    for (let steps = 0; steps < 30 && hook; steps += 1) {
-      if (isFalabellaLoginConfig(hook.memoizedState)) return true;
-      hook = hook.next ?? null;
-    }
+  for (let depth = 0; depth < 15 && current; depth += 1) {
+    if (typeof current.type === "function") return fiberHasFalabellaLoginConfig(current);
     current = current.return ?? null;
   }
   return false;
@@ -108,8 +128,9 @@ export function fiberHasFalabellaLoginConfig(fiber: FalabellaFiber | null | unde
 
 /**
  * In-page predicate. Self-contained so Playwright can serialize it: the
- * submit closure reads configs from the render that created it, and the
- * button can already be enabled on an earlier render.
+ * submit closure reads `configs` from the render that created it. The env
+ * object and the layout `use()` payload both show up earlier and must not
+ * count.
  */
 export function falabellaDrawerConfigsReady(): boolean {
   const isConfig = (value: unknown): boolean => {
@@ -122,7 +143,10 @@ export function falabellaDrawerConfigsReady(): boolean {
       }
     }
     if (!current || typeof current !== "object") return false;
-    return "datadog" in current || "keys-flagr" in current || "last_digit_rollout" in current;
+    if ("configs" in current) {
+      return isConfig((current as { configs: unknown }).configs);
+    }
+    return "keys-flagr" in current || "last_digit_rollout" in current;
   };
 
   const form = document.querySelector('form[class*="DrawerFormLogin"]');
@@ -130,15 +154,23 @@ export function falabellaDrawerConfigsReady(): boolean {
   const fiberKey = Object.keys(form).find((key) => key.startsWith("__reactFiber"));
   if (!fiberKey) return false;
   let fiber = (form as unknown as Record<string, FalabellaFiber | undefined>)[fiberKey] ?? null;
-  for (let depth = 0; depth < 30 && fiber; depth += 1) {
-    let hook = fiber.memoizedState ?? null;
-    for (let steps = 0; steps < 30 && hook; steps += 1) {
-      if (isConfig(hook.memoizedState)) return true;
-      hook = hook.next ?? null;
-    }
+  for (let depth = 0; depth < 15 && fiber; depth += 1) {
+    if (typeof fiber.type === "function") break;
     fiber = fiber.return ?? null;
   }
+  if (!fiber || typeof fiber.type !== "function") return false;
+  let hook = fiber.memoizedState ?? null;
+  for (let steps = 0; steps < 30 && hook; steps += 1) {
+    if (isConfig(hook.memoizedState)) return true;
+    hook = hook.next ?? null;
+  }
   return false;
+}
+
+/** Bank error id from `/?errorMessage=`, or null. Not the rest of the query. */
+export function falabellaLoginErrorCode(url: string): string | null {
+  const match = /[?&]errorMessage=([A-Za-z0-9_]+)/.exec(url);
+  return match?.[1] ?? null;
 }
 
 /** RUT as `12345678-9` (max 10 chars on the new field). Dots and spaces stripped. */
