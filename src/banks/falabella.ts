@@ -5,8 +5,10 @@ import type { BankMovement, BankScraper, CreditCardBalance, MovementSource, Scra
 import { MOVEMENT_SOURCE } from "../types.js";
 import { DebugLog, delay, deduplicateAcrossSources, deduplicateMovements, findChrome, monthYearLabel, normalizeDate, normalizeOwner, normalizeInstallments, parseChileanAmount, createCartolaDateContext, applyMonthYearHeader, resolveCartolaDate } from "../utils.js";
 import {
+  FALABELLA_LOGIN_CONFIGS_ERROR,
   FALABELLA_LOGIN_INCOMPLETE_ERROR,
   FALABELLA_LOGIN_SELECTORS,
+  falabellaLoginBounced,
   falabellaLoginIncomplete,
   submitFalabellaLogin,
 } from "./falabella-login.js";
@@ -93,9 +95,11 @@ async function login(
     doScreenshots: boolean;
     progress: (s: string) => void;
     retryLogin?: boolean;
+    loginAttempt?: number;
   },
 ): Promise<{ success: true } | { success: false; error: string; screenshot?: string }> {
   const { rut, password, debugLog, doScreenshots, progress, retryLogin } = opts;
+  const loginAttempt = opts.loginAttempt ?? 1;
   debugLog.push("1. Navigating to bank homepage...");
   progress("Abriendo sitio del banco...");
   await page.goto(BANK_URL, { waitUntil: "domcontentloaded" });
@@ -168,6 +172,16 @@ async function login(
   if (errorText && errorText.trim().length > 5 && errorText.trim().length < 200) {
     const ss = (await page.screenshot()).toString("base64");
     return { success: false, error: `Error del banco: ${errorText.trim()}`, screenshot: ss };
+  }
+
+  if (falabellaLoginBounced(page.url())) {
+    debugLog.push("  Homepage reloaded with errorMessage (login configs were not ready at submit)");
+    if (loginAttempt < 2) {
+      debugLog.push("  Retrying login once");
+      return login(page, { ...opts, loginAttempt: loginAttempt + 1 });
+    }
+    const ss = await page.screenshot().then((b) => b.toString("base64")).catch(() => undefined);
+    return { success: false, error: FALABELLA_LOGIN_CONFIGS_ERROR, screenshot: ss };
   }
 
   if (await page.locator(FALABELLA_LOGIN_SELECTORS.password).first().isVisible().catch(() => false)) {
@@ -1409,7 +1423,7 @@ async function scrapeFalabella(options: ScraperOptions): Promise<ScrapeResult> {
       retryLogin,
     });
     if (accountPhase !== "ready" && await isLoginIncomplete(page)) {
-      debugLog.push("  Still on the public site after login (no product card, login form or public header visible)");
+      debugLog.push("  Still on the public site after login");
       return await dashboardFailure(FALABELLA_LOGIN_INCOMPLETE_ERROR, "login-incomplete");
     }
     if (retryLogin === false && accountPhase === "bank-error") {
