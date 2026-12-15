@@ -9,6 +9,7 @@ import {
   BICE_TC_ROW_ATTEMPTS,
   BICE_TC_ROW_TIMEOUT_MS,
   describePage,
+  isCloudflareChallengeText,
   isCloudflareInterstitial,
   isEmptyBiceScrape,
   isLoginUrl,
@@ -95,6 +96,9 @@ describe("Cloudflare interstitial", () => {
     expect(isCloudflareInterstitial("Checking your browser")).toBe(true);
     expect(isCloudflareInterstitial("Banco BICE")).toBe(false);
     expect(isCloudflareInterstitial("")).toBe(false);
+    expect(isCloudflareChallengeText("Banco BICE", "Para continuar, necesitamos verificar que eres una persona.")).toBe(true);
+    expect(isCloudflareChallengeText("Banco BICE", "Verify you are human")).toBe(true);
+    expect(isCloudflareChallengeText("Banco BICE", "Saldos y movimientos")).toBe(false);
   });
 
   it("waits, reloads once, then gives up while the challenge title stays", () => {

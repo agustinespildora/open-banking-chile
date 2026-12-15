@@ -72,6 +72,14 @@ export function isCloudflareInterstitial(title: string): boolean {
   return CLOUDFLARE_TITLE_RE.test(title.trim());
 }
 
+const CLOUDFLARE_BODY_RE =
+  /verificar que eres una persona|verify you are human|just a moment|un momento|checking your browser/i;
+
+/** Title or the managed-challenge copy ("Para continuar, necesitamos verificar…"). */
+export function isCloudflareChallengeText(title: string, body = ""): boolean {
+  return isCloudflareInterstitial(title) || CLOUDFLARE_BODY_RE.test(body);
+}
+
 /**
  * While a Cloudflare challenge title is up: wait, reload once, then give up.
  * A cleared title is done even if the elapsed time is still inside the budget.
@@ -116,6 +124,14 @@ async function pageTitle(page: Page): Promise<string> {
   return page.title().catch(() => "");
 }
 
+async function pageLooksChallenged(page: Page): Promise<boolean> {
+  const title = await pageTitle(page);
+  const body = await page
+    .evaluate(() => (document.body?.innerText || "").slice(0, 800))
+    .catch(() => "");
+  return isCloudflareChallengeText(title, body);
+}
+
 /**
  * Stay on a Cloudflare interstitial until the title changes. Reload once if it
  * is still the challenge after `BICE_CF_RELOAD_AFTER_MS`, and click a Turnstile
@@ -130,7 +146,7 @@ async function awaitChallengeClear(page: Page, debugLog: string[], label: string
     const title = await pageTitle(page);
     const action = nextCloudflareAction({
       elapsedMs: Date.now() - started,
-      challenged: isCloudflareInterstitial(title),
+      challenged: await pageLooksChallenged(page),
       reloaded,
     });
     if (action === "done") {
@@ -145,6 +161,7 @@ async function awaitChallengeClear(page: Page, debugLog: string[], label: string
     }
     if (action === "reload") {
       reloaded = true;
+      nudged = false;
       debugLog.push(`  Cloudflare still up on ${label}; reloading once`);
       await page.reload({ waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
       await delay(1500);
@@ -169,6 +186,13 @@ async function nudgeCloudflare(page: Page): Promise<boolean> {
       await page.mouse.click(box.x + Math.min(28, box.width / 4), box.y + box.height / 2).catch(() => {});
       return true;
     }
+  }
+  for (const frame of page.frames()) {
+    if (frame === page.mainFrame()) continue;
+    const checkbox = await frame.$('input[type="checkbox"]').catch(() => null);
+    if (!checkbox) continue;
+    await checkbox.click().catch(() => {});
+    return true;
   }
   const legacy = await page.$("#challenge-stage input[type='checkbox']");
   if (!legacy) return false;
@@ -319,8 +343,21 @@ async function login(
   else await loginPage.keyboard.press("Enter");
 
   try { await loginPage.waitForNavigation({ timeout: 20000 }); } catch { /* SPA */ }
-  await delay(3000);
+  await delay(2000);
   await doSave(loginPage, "04-after-login");
+
+  // Leaving login.bice.cl is not the portal. The next hop is often the
+  // "Verify you are human" challenge on portalpersonas, and the account
+  // link does not exist until that clears.
+  if (await pageLooksChallenged(loginPage)) {
+    const title = await pageTitle(loginPage);
+    debugLog.push(`  Post-login page is a Cloudflare challenge (${describePage(loginPage.url(), title)})`);
+    const cleared = await awaitChallengeClear(loginPage, debugLog, "post-login");
+    if (!cleared || (await pageLooksChallenged(loginPage))) {
+      const ss = await loginPage.screenshot({ encoding: "base64" });
+      return { success: false, error: "Cloudflare no dejó pasar después del login", screenshot: ss as string };
+    }
+  }
 
   if (isLoginUrl(loginPage.url())) {
     const errorText = await loginPage.evaluate(() => {
@@ -993,7 +1030,13 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
   // Navigate to movements
   progress("Navegando a movimientos...");
   debugLog.push("9. Navigating to movements...");
-  const link = await activePage.$("a.ultimosMov");
+  let link = await activePage.$("a.ultimosMov");
+  if (!link) {
+    try {
+      await activePage.waitForSelector("a.ultimosMov", { timeout: 15000 });
+      link = await activePage.$("a.ultimosMov");
+    } catch { /* portal still settling */ }
+  }
   if (!link) {
     await saveFailureArtifacts(activePage, { bank, label: "account-nav", debugLog });
     const ss = await activePage.screenshot({ encoding: "base64" });
