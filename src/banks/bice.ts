@@ -17,6 +17,12 @@ const LOGIN_HOST_RE = /(^|\.)(login|auth)\.bice\.cl$/;
 export const BICE_TC_ROW_TIMEOUT_MS = 20_000;
 /** How many times to wait/reload before giving up on TC rows. */
 export const BICE_TC_ROW_ATTEMPTS = 4;
+/**
+ * Billed statements to open when `BICE_MONTHS` is unset. The unbilled tab is
+ * often an empty state ("Aún no tienes movimientos en este periodo") while
+ * the previous statements hold the card rows.
+ */
+export const BICE_TC_BILLED_PERIODS_MIN = 3;
 
 /** How long to stay on a Cloudflare "Just a moment..." interstitial. */
 export const BICE_CF_CLEAR_TIMEOUT_MS = 45_000;
@@ -34,19 +40,27 @@ export function isEmptyBiceScrape(input: { accountMovements: number; tcMovements
   return input.accountMovements <= 0 && input.tcMovements <= 0;
 }
 
+/** How many billed TC periods to open. `BICE_MONTHS` can only raise the minimum. */
+export function billedPeriodsToRead(configuredMonths: number): number {
+  const configured = Math.min(Math.max(Math.trunc(configuredMonths) || 0, 0), 11);
+  return Math.max(configured, BICE_TC_BILLED_PERIODS_MIN);
+}
+
 /**
- * Decide the next TC-row wait step. A skeleton on the first attempt still gets
- * one more wait (the request may be in flight). A skeleton that is still there
- * after that is stuck, so reload instead of burning the rest of the budget on
- * the same placeholder. An idle empty page reloads immediately.
+ * Decide the next TC-row wait step. A transaction skeleton on the first attempt
+ * still gets one more wait. A skeleton that is still there after that is stuck,
+ * so reload. A settled empty state (the bank's own "sin movimientos" panel) is
+ * not a skeleton — the menu chrome keeps a `skeleton` class after the list loads.
  */
 export function nextTcRowWaitAction(input: {
   attempt: number;
   maxAttempts: number;
   rowsFound: boolean;
   skeletonVisible: boolean;
-}): "done" | "wait-more" | "reload" | "give-up" {
+  settledEmpty?: boolean;
+}): "done" | "empty" | "wait-more" | "reload" | "give-up" {
   if (input.rowsFound) return "done";
+  if (input.settledEmpty) return "empty";
   if (input.attempt >= input.maxAttempts) return "give-up";
   if (input.skeletonVisible && input.attempt <= 1) return "wait-more";
   return "reload";
@@ -647,7 +661,21 @@ async function extractCreditCardInfo(page: Page, debugLog: string[]): Promise<{ 
   return { balance: ccBalance, movements: [] };
 }
 
-async function extractTcMovementsFromPage(page: Page, source: MovementSource): Promise<BankMovement[]> {
+function parseTcAmount(text: string, currency: "CLP" | "USD"): number {
+  if (currency === "CLP") return Math.abs(parseChileanAmount(text));
+  const negative = /-|−/.test(text);
+  const clean = text.replace(/[^0-9.,]/g, "");
+  const normalized = clean.includes(",") ? clean.replace(/\./g, "").replace(",", ".") : clean;
+  const value = Math.abs(parseFloat(normalized));
+  if (!Number.isFinite(value)) return 0;
+  return negative ? -value : value;
+}
+
+async function extractTcMovementsFromPage(
+  page: Page,
+  source: MovementSource,
+  currency: "CLP" | "USD" = "CLP",
+): Promise<BankMovement[]> {
   const raw = await page.evaluate(() => {
     const results: Array<{ date: string; description: string; amount: string; installments: string }> = [];
 
@@ -690,7 +718,7 @@ async function extractTcMovementsFromPage(page: Page, source: MovementSource): P
 
   return raw
     .map((r) => {
-      const amountVal = parseChileanAmount(r.amount);
+      const amountVal = Math.abs(parseTcAmount(r.amount, currency));
       if (amountVal === 0) return null;
       // TC movements are always expenses (negative)
       // Exception: abonos/payments which are credits
@@ -711,6 +739,7 @@ async function extractTcMovementsFromPage(page: Page, source: MovementSource): P
         amount,
         balance: 0,
         source,
+        currency: currency === "USD" ? "USD" : undefined,
         installments: r.installments && r.installments !== "1 de 1" ? r.installments : undefined,
       } as BankMovement;
     })
@@ -740,23 +769,34 @@ async function clickTcTab(page: Page, tabText: string): Promise<boolean> {
   return clicked;
 }
 
-async function clickBilledPeriod(page: Page, periodIndex: number): Promise<boolean> {
-  const clicked = await page.evaluate((idx) => {
-    const buttons = document.querySelectorAll('button[role="tab"], button');
-    const periodButtons = Array.from(buttons).filter((btn) => {
-      const text = (btn as HTMLElement).innerText?.trim() || "";
-      return text.includes("Periodo de facturación");
+async function clickBilledPeriod(page: Page, periodIndex: number, debugLog: string[]): Promise<boolean> {
+  const result = await page.evaluate((idx) => {
+    const root = document.querySelector("app-credit-card-transactions") ?? document.body;
+    const candidates = Array.from(root.querySelectorAll("button, [role='tab'], li"));
+    const periodButtons = candidates.filter((btn) => {
+      const text = ((btn as HTMLElement).innerText || "").trim().replace(/\s+/g, " ");
+      if (text.length === 0 || text.length > 80) return false;
+      if (/movimientos|en cuotas|nacional|internacional/i.test(text)) return false;
+      return /periodo de facturaci[oó]n|\d{1,2}\s+[A-Za-zÁÉÍÓÚáéíóú]{3,}\.?\s+\d{4}/i.test(text);
     });
-    if (idx >= periodButtons.length) return false;
+    const labels = periodButtons
+      .map((btn) => ((btn as HTMLElement).innerText || "").trim().replace(/\s+/g, " "))
+      .slice(0, 8);
+    if (idx >= periodButtons.length) return { clicked: false, labels };
     (periodButtons[idx] as HTMLElement).click();
-    return true;
+    return { clicked: true, labels };
   }, periodIndex);
 
-  if (clicked) await delay(3000);
-  return clicked;
+  debugLog.push(`TC: period controls (${result.labels.length}): ${result.labels.join(" | ") || "(none)"}`);
+  if (result.clicked) await delay(1500);
+  return result.clicked;
 }
 
-async function inspectTcRowState(page: Page): Promise<{ rowCount: number; skeletonVisible: boolean }> {
+async function inspectTcRowState(page: Page): Promise<{
+  rowCount: number;
+  skeletonVisible: boolean;
+  settledEmpty: boolean;
+}> {
   return page.evaluate(() => {
     let rowCount = 0;
     const visit = (root: ParentNode) => {
@@ -766,24 +806,43 @@ async function inspectTcRowState(page: Page): Promise<{ rowCount: number; skelet
       });
     };
     visit(document);
-    const body = document.body?.innerText || "";
+    const list = document.querySelector("lib-transactions-container");
+    const settledEmpty = !!list?.querySelector(".transactions-empty-state");
+    // The portal menu keeps `menu-skeleton` / `container-skeleton` after the
+    // list has rendered. Only the transaction list's own placeholder counts.
     const skeletonVisible =
       rowCount === 0 &&
-      (/cargando|loading|skeleton/i.test(body) ||
-        !!document.querySelector("[class*='skeleton'], [class*='Skeleton'], .loading, [aria-busy='true']"));
-    return { rowCount, skeletonVisible };
-  }).catch(() => ({ rowCount: 0, skeletonVisible: false }));
+      !settledEmpty &&
+      !!list?.querySelector(".transaction-skeleton, [class*='transaction-skeleton']");
+    return { rowCount, skeletonVisible, settledEmpty };
+  }).catch(() => ({ rowCount: 0, skeletonVisible: false, settledEmpty: false }));
 }
 
-/** Scroll the movement list into view so a below-the-fold skeleton can start loading. */
+async function clickSegment(page: Page, label: string): Promise<boolean> {
+  const clicked = await page.evaluate((text) => {
+    const root = document.querySelector("app-segmented-control");
+    if (!root) return false;
+    for (const span of root.querySelectorAll("span")) {
+      if ((span.textContent || "").trim() === text) {
+        (span as HTMLElement).click();
+        return true;
+      }
+    }
+    return false;
+  }, label);
+  if (clicked) await delay(1500);
+  return clicked;
+}
+
+/** Scroll the movement list into view so a below-the-fold list can start loading. */
 async function scrollTcMovementList(page: Page, debugLog: string[]): Promise<void> {
   const scrolled = await page.evaluate(() => {
     const target = document.querySelector(
-      "[class*='skeleton'], [class*='Skeleton'], app-transaction-row, [class*='transaction']",
+      "lib-transactions-container, app-transaction-row, .transaction-skeleton",
     );
     if (target) {
       target.scrollIntoView({ block: "center" });
-      return "element";
+      return "list";
     }
     window.scrollTo(0, document.body.scrollHeight);
     return "bottom";
@@ -792,16 +851,24 @@ async function scrollTcMovementList(page: Page, debugLog: string[]): Promise<voi
 }
 
 /**
- * Wait for TC transaction rows with retries. Uses a per-attempt timeout plus
- * conditional reload when the page looks idle (no skeleton) but still empty.
+ * Wait until transaction rows appear or the bank shows its empty state.
+ * `allowReload` is only for the first unbilled view: a reload of
+ * movimientos-tc drops the facturados tab.
  */
-async function waitForTcTransactionRows(page: Page, debugLog: string[]): Promise<boolean> {
+async function waitForTcTransactionRows(
+  page: Page,
+  debugLog: string[],
+  opts: { allowReload?: boolean } = {},
+): Promise<"rows" | "empty" | "timeout"> {
+  const allowReload = opts.allowReload !== false;
   debugLog.push("TC: Waiting for transaction data to load...");
   await scrollTcMovementList(page, debugLog);
 
   for (let attempt = 1; attempt <= BICE_TC_ROW_ATTEMPTS; attempt++) {
     try {
-      await page.waitForSelector("app-transaction-row", { timeout: BICE_TC_ROW_TIMEOUT_MS });
+      await page.waitForSelector("app-transaction-row, lib-transactions-container .transactions-empty-state", {
+        timeout: BICE_TC_ROW_TIMEOUT_MS,
+      });
     } catch {
       /* fall through to state check, including open shadow roots */
     }
@@ -812,11 +879,16 @@ async function waitForTcTransactionRows(page: Page, debugLog: string[]): Promise
       maxAttempts: BICE_TC_ROW_ATTEMPTS,
       rowsFound: state.rowCount > 0,
       skeletonVisible: state.skeletonVisible,
+      settledEmpty: state.settledEmpty,
     });
 
     if (action === "done") {
       debugLog.push(`TC: Transaction rows appeared (attempt ${attempt}, count=${state.rowCount})`);
-      return true;
+      return "rows";
+    }
+    if (action === "empty") {
+      debugLog.push("TC: list settled empty (no movements in this period)");
+      return "empty";
     }
 
     debugLog.push(
@@ -825,7 +897,7 @@ async function waitForTcTransactionRows(page: Page, debugLog: string[]): Promise
 
     if (action === "give-up") break;
 
-    if (action === "wait-more") {
+    if (action === "wait-more" || !allowReload) {
       await delay(4000);
       continue;
     }
@@ -840,16 +912,20 @@ async function waitForTcTransactionRows(page: Page, debugLog: string[]): Promise
     await delay(2000);
   }
 
-  const hint = await page.evaluate(() => ({
-    iframes: document.querySelectorAll("iframe").length,
-    skeletons: document.querySelectorAll("[class*='skeleton'], [class*='Skeleton']").length,
-    busy: document.querySelectorAll("[aria-busy='true']").length,
-  })).catch(() => null);
-  if (hint) {
-    debugLog.push(`TC: still empty (iframes=${hint.iframes}, skeletons=${hint.skeletons}, busy=${hint.busy})`);
-  }
   debugLog.push(`TC: Transaction rows did not appear after ${BICE_TC_ROW_ATTEMPTS} attempts`);
-  return false;
+  return "timeout";
+}
+
+async function collectTcRows(
+  page: Page,
+  debugLog: string[],
+  source: MovementSource,
+  currency: "CLP" | "USD",
+  allowReload: boolean,
+): Promise<BankMovement[]> {
+  const status = await waitForTcTransactionRows(page, debugLog, { allowReload });
+  if (status !== "rows") return [];
+  return extractTcMovementsFromPage(page, source, currency);
 }
 
 // ─── Main scrape function ────────────────────────────────────────
@@ -948,11 +1024,11 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
   const tcNav = await navigateToTcMovements(activePage, debugLog);
   if (tcNav) {
     if (await clickTcTab(activePage, "no facturados")) debugLog.push("TC: Clicked unbilled tab");
-    const rowsReady = await waitForTcTransactionRows(activePage, debugLog);
-    if (!rowsReady) {
+    const unbilledWait = await waitForTcTransactionRows(activePage, debugLog, { allowReload: true });
+    if (unbilledWait === "timeout") {
       await saveFailureArtifacts(activePage, { bank, label: "tc-rows-timeout", debugLog });
     }
-    await delay(1500);
+    await delay(800);
     await doSave(activePage, "06-tc-page");
 
     // Extract credit card balance info (cupos can render without rows)
@@ -961,35 +1037,67 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
       creditCards = [ccInfo.balance];
     }
 
-    // Extract unbilled movements (default tab: "Movimientos no facturados")
-    const unbilled = await extractTcMovementsFromPage(activePage, MOVEMENT_SOURCE.credit_card_unbilled);
-    debugLog.push(`TC: Unbilled movements: ${unbilled.length}`);
+    const unbilled = unbilledWait === "rows"
+      ? await extractTcMovementsFromPage(activePage, MOVEMENT_SOURCE.credit_card_unbilled, "CLP")
+      : [];
+    debugLog.push(`TC: Unbilled nacional: ${unbilled.length}`);
     movements.push(...unbilled);
 
-    // Extract billed movements if BICE_MONTHS is set
-    const tcMonths = Math.min(Math.max(parseInt(process.env.BICE_MONTHS || "0", 10) || 0, 0), 11);
-    if (tcMonths > 0) {
-      debugLog.push(`TC: Fetching ${tcMonths} billed period(s)...`);
-      progress(`Extrayendo ${tcMonths} periodo(s) facturado(s) de TC...`);
+    if (await clickSegment(activePage, "Internacional")) {
+      debugLog.push("TC: Switched to Internacional (unbilled)");
+      const intl = await collectTcRows(
+        activePage,
+        debugLog,
+        MOVEMENT_SOURCE.credit_card_unbilled,
+        "USD",
+        false,
+      );
+      debugLog.push(`TC: Unbilled internacional: ${intl.length}`);
+      movements.push(...intl);
+    }
 
-      // Switch to billed tab
-      if (await clickTcTab(activePage, "Movimientos facturados")) {
-        await waitForTcTransactionRows(activePage, debugLog);
-        await doSave(activePage, "06b-tc-billed");
-        await delay(2000);
+    // The open period is often empty. Previous statements are under facturados.
+    const configuredMonths = parseInt(process.env.BICE_MONTHS || "0", 10) || 0;
+    const billedPeriods = billedPeriodsToRead(configuredMonths);
+    debugLog.push(`TC: Fetching ${billedPeriods} billed period(s)...`);
+    progress(`Extrayendo ${billedPeriods} periodo(s) facturado(s) de TC...`);
 
-        for (let i = 0; i < tcMonths; i++) {
-          if (!(await clickBilledPeriod(activePage, i))) {
-            debugLog.push(`TC: Period ${i + 1} not available`);
-            break;
-          }
-          await waitForTcTransactionRows(activePage, debugLog);
-          await delay(1500);
-          const billed = await extractTcMovementsFromPage(activePage, MOVEMENT_SOURCE.credit_card_billed);
-          debugLog.push(`TC: Billed period ${i + 1}: ${billed.length} movements`);
-          movements.push(...billed);
+    if (await clickTcTab(activePage, "Movimientos facturados")) {
+      await doSave(activePage, "06b-tc-billed");
+      for (let i = 0; i < billedPeriods; i++) {
+        const selected = await clickBilledPeriod(activePage, i, debugLog);
+        if (!selected && i > 0) {
+          debugLog.push(`TC: Period ${i + 1} not available`);
+          break;
+        }
+        if (!selected) debugLog.push("TC: no period button; reading the facturados view as shown");
+        if (await clickSegment(activePage, "Nacional")) {
+          debugLog.push(`TC: Billed period ${i + 1} nacional`);
+        }
+        const billed = await collectTcRows(
+          activePage,
+          debugLog,
+          MOVEMENT_SOURCE.credit_card_billed,
+          "CLP",
+          false,
+        );
+        debugLog.push(`TC: Billed period ${i + 1} nacional: ${billed.length}`);
+        movements.push(...billed);
+
+        if (await clickSegment(activePage, "Internacional")) {
+          const billedIntl = await collectTcRows(
+            activePage,
+            debugLog,
+            MOVEMENT_SOURCE.credit_card_billed,
+            "USD",
+            false,
+          );
+          debugLog.push(`TC: Billed period ${i + 1} internacional: ${billedIntl.length}`);
+          movements.push(...billedIntl);
         }
       }
+    } else {
+      debugLog.push("TC: Facturados tab not found");
     }
   } else {
     debugLog.push("TC: Could not navigate to credit card section");

@@ -2,7 +2,9 @@ import { describe, it, expect } from "vitest";
 import {
   BICE_CF_CLEAR_TIMEOUT_MS,
   BICE_CF_RELOAD_AFTER_MS,
+  BICE_TC_BILLED_PERIODS_MIN,
   BICE_EMPTY_SCRAPE_ERROR,
+  billedPeriodsToRead,
   BICE_PERSONAS_LOGIN_URL,
   BICE_TC_ROW_ATTEMPTS,
   BICE_TC_ROW_TIMEOUT_MS,
@@ -74,6 +76,18 @@ describe("nextTcRowWaitAction", () => {
     ).toBe("give-up");
   });
 
+  it("treats the bank empty-state as settled, not as a skeleton", () => {
+    expect(
+      nextTcRowWaitAction({
+        attempt: 1,
+        maxAttempts: 4,
+        rowsFound: false,
+        skeletonVisible: false,
+        settledEmpty: true,
+      }),
+    ).toBe("empty");
+  });
+
   it("uses a multi-attempt budget longer than a single flat 20s wait", () => {
     expect(BICE_TC_ROW_ATTEMPTS).toBeGreaterThanOrEqual(3);
     expect(BICE_TC_ROW_TIMEOUT_MS).toBeGreaterThanOrEqual(15_000);
@@ -95,6 +109,14 @@ describe("Cloudflare interstitial", () => {
     expect(nextCloudflareAction({ elapsedMs: BICE_CF_RELOAD_AFTER_MS, challenged: true, reloaded: false })).toBe("reload");
     expect(nextCloudflareAction({ elapsedMs: BICE_CF_RELOAD_AFTER_MS + 1000, challenged: true, reloaded: true })).toBe("wait");
     expect(nextCloudflareAction({ elapsedMs: BICE_CF_CLEAR_TIMEOUT_MS, challenged: true, reloaded: true })).toBe("give-up");
+  });
+});
+
+describe("billedPeriodsToRead", () => {
+  it("reads recent statements even when BICE_MONTHS is unset", () => {
+    expect(billedPeriodsToRead(0)).toBe(BICE_TC_BILLED_PERIODS_MIN);
+    expect(billedPeriodsToRead(5)).toBe(5);
+    expect(billedPeriodsToRead(20)).toBe(11);
   });
 });
 
