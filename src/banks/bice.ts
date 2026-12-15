@@ -60,7 +60,8 @@ export function nextTcRowWaitAction(input: {
   settledEmpty?: boolean;
 }): "done" | "empty" | "wait-more" | "reload" | "give-up" {
   if (input.rowsFound) return "done";
-  if (input.settledEmpty) return "empty";
+  // The previous tab's empty state stays in the DOM for a moment after a click.
+  if (input.settledEmpty) return input.attempt < 1 ? "wait-more" : "empty";
   if (input.attempt >= input.maxAttempts) return "give-up";
   if (input.skeletonVisible && input.attempt <= 1) return "wait-more";
   return "reload";
@@ -769,27 +770,55 @@ async function clickTcTab(page: Page, tabText: string): Promise<boolean> {
   return clicked;
 }
 
-async function clickBilledPeriod(page: Page, periodIndex: number, debugLog: string[]): Promise<boolean> {
-  const result = await page.evaluate((idx) => {
-    const root = document.querySelector("app-credit-card-transactions") ?? document.body;
-    const candidates = Array.from(root.querySelectorAll("button, [role='tab'], li"));
-    const periodButtons = candidates.filter((btn) => {
-      const text = ((btn as HTMLElement).innerText || "").trim().replace(/\s+/g, " ");
-      if (text.length === 0 || text.length > 80) return false;
-      if (/movimientos|en cuotas|nacional|internacional/i.test(text)) return false;
-      return /periodo de facturaci[oó]n|\d{1,2}\s+[A-Za-zÁÉÍÓÚáéíóú]{3,}\.?\s+\d{4}/i.test(text);
+/** Tag names inside the movement list, so an empty extract still says what rendered. */
+async function describeTcList(page: Page): Promise<string> {
+  return page.evaluate(() => {
+    const list = document.querySelector("lib-transactions-container");
+    if (!list) return "no-list";
+    const tags = new Set<string>();
+    list.querySelectorAll("*").forEach((el) => {
+      const name = el.tagName.toLowerCase();
+      if (name.includes("transaction") || name.includes("row") || name.startsWith("app-") || name.startsWith("lib-")) {
+        tags.add(name);
+      }
     });
-    const labels = periodButtons
-      .map((btn) => ((btn as HTMLElement).innerText || "").trim().replace(/\s+/g, " "))
-      .slice(0, 8);
-    if (idx >= periodButtons.length) return { clicked: false, labels };
-    (periodButtons[idx] as HTMLElement).click();
-    return { clicked: true, labels };
-  }, periodIndex);
+    const empty = list.querySelector(".transactions-empty-state") ? "empty" : "has-content";
+    return `${empty} tags=${[...tags].slice(0, 12).join(",") || "none"}`;
+  });
+}
 
-  debugLog.push(`TC: period controls (${result.labels.length}): ${result.labels.join(" | ") || "(none)"}`);
-  if (result.clicked) await delay(1500);
-  return result.clicked;
+/** Unique billed-period labels. Nested buttons repeat the same text twice. */
+async function billedPeriodLabels(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const root = document.querySelector("app-credit-card-transactions") ?? document.body;
+    const seen = new Set<string>();
+    const labels: string[] = [];
+    for (const btn of root.querySelectorAll("button, [role='tab'], li")) {
+      const text = ((btn as HTMLElement).innerText || "").trim().replace(/\s+/g, " ");
+      if (text.length === 0 || text.length > 80) continue;
+      if (/movimientos|en cuotas|nacional|internacional/i.test(text)) continue;
+      if (!/periodo de facturaci[oó]n|\d{1,2}\s+[A-Za-zÁÉÍÓÚáéíóú]{3,}\.?\s+\d{4}/i.test(text)) continue;
+      if (seen.has(text)) continue;
+      seen.add(text);
+      labels.push(text);
+    }
+    return labels;
+  });
+}
+
+async function clickBilledPeriodLabel(page: Page, label: string): Promise<boolean> {
+  const clicked = await page.evaluate((wanted) => {
+    const root = document.querySelector("app-credit-card-transactions") ?? document.body;
+    for (const btn of root.querySelectorAll("button, [role='tab'], li")) {
+      const text = ((btn as HTMLElement).innerText || "").trim().replace(/\s+/g, " ");
+      if (text !== wanted) continue;
+      (btn as HTMLElement).click();
+      return true;
+    }
+    return false;
+  }, label);
+  if (clicked) await delay(1500);
+  return clicked;
 }
 
 async function inspectTcRowState(page: Page): Promise<{
@@ -1064,15 +1093,22 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
 
     if (await clickTcTab(activePage, "Movimientos facturados")) {
       await doSave(activePage, "06b-tc-billed");
-      for (let i = 0; i < billedPeriods; i++) {
-        const selected = await clickBilledPeriod(activePage, i, debugLog);
-        if (!selected && i > 0) {
-          debugLog.push(`TC: Period ${i + 1} not available`);
-          break;
+      // The tab opens on the latest statement. The "Periodo de facturación"
+      // buttons are older ranges; reading those first hides the current one.
+      const labels = await billedPeriodLabels(activePage);
+      debugLog.push(`TC: older periods (${labels.length}): ${labels.join(" | ") || "(none)"}`);
+      const views = ["latest", ...labels.slice(0, Math.max(0, billedPeriods - 1))];
+      for (const view of views) {
+        if (view !== "latest") {
+          if (!(await clickTcTab(activePage, "Movimientos facturados"))) break;
+          if (!(await clickBilledPeriodLabel(activePage, view))) {
+            debugLog.push(`TC: could not open period ${view}`);
+            continue;
+          }
         }
-        if (!selected) debugLog.push("TC: no period button; reading the facturados view as shown");
+        debugLog.push(`TC: Billed ${view} nacional`);
         if (await clickSegment(activePage, "Nacional")) {
-          debugLog.push(`TC: Billed period ${i + 1} nacional`);
+          /* segment is already nacional on a fresh tab */
         }
         const billed = await collectTcRows(
           activePage,
@@ -1081,7 +1117,8 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
           "CLP",
           false,
         );
-        debugLog.push(`TC: Billed period ${i + 1} nacional: ${billed.length}`);
+        debugLog.push(`TC: Billed ${view} nacional: ${billed.length}`);
+        if (billed.length === 0) debugLog.push(`TC: list hint ${await describeTcList(activePage)}`);
         movements.push(...billed);
 
         if (await clickSegment(activePage, "Internacional")) {
@@ -1092,7 +1129,8 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
             "USD",
             false,
           );
-          debugLog.push(`TC: Billed period ${i + 1} internacional: ${billedIntl.length}`);
+          debugLog.push(`TC: Billed ${view} internacional: ${billedIntl.length}`);
+          if (billedIntl.length === 0) debugLog.push(`TC: list hint ${await describeTcList(activePage)}`);
           movements.push(...billedIntl);
         }
       }

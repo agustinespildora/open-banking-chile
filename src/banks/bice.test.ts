@@ -76,16 +76,10 @@ describe("nextTcRowWaitAction", () => {
     ).toBe("give-up");
   });
 
-  it("treats the bank empty-state as settled, not as a skeleton", () => {
-    expect(
-      nextTcRowWaitAction({
-        attempt: 1,
-        maxAttempts: 4,
-        rowsFound: false,
-        skeletonVisible: false,
-        settledEmpty: true,
-      }),
-    ).toBe("empty");
+  it("treats the bank empty-state as settled after one poll", () => {
+    const settled = { maxAttempts: 4, rowsFound: false, skeletonVisible: false, settledEmpty: true };
+    expect(nextTcRowWaitAction({ ...settled, attempt: 0 })).toBe("wait-more");
+    expect(nextTcRowWaitAction({ ...settled, attempt: 1 })).toBe("empty");
   });
 
   it("uses a multi-attempt budget longer than a single flat 20s wait", () => {
