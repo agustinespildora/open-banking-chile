@@ -18,6 +18,14 @@ export const BICE_TC_ROW_TIMEOUT_MS = 20_000;
 /** How many times to wait/reload before giving up on TC rows. */
 export const BICE_TC_ROW_ATTEMPTS = 4;
 
+/** How long to stay on a Cloudflare "Just a moment..." interstitial. */
+export const BICE_CF_CLEAR_TIMEOUT_MS = 45_000;
+/** Reload the challenge once after this long if the title has not changed. */
+export const BICE_CF_RELOAD_AFTER_MS = 12_000;
+
+const CLOUDFLARE_TITLE_RE =
+  /just a moment|un momento|checking your browser|verifique que usted|cf-browser-verification|attention required/i;
+
 export const BICE_EMPTY_SCRAPE_ERROR =
   "Banco BICE: login OK pero no se extrajo ningún movimiento de cuenta ni tarjeta.";
 
@@ -27,8 +35,10 @@ export function isEmptyBiceScrape(input: { accountMovements: number; tcMovements
 }
 
 /**
- * Decide the next TC-row wait step. Prefer another wait while a skeleton/spinner
- * is still showing; otherwise reload the TC page and wait again.
+ * Decide the next TC-row wait step. A skeleton on the first attempt still gets
+ * one more wait (the request may be in flight). A skeleton that is still there
+ * after that is stuck, so reload instead of burning the rest of the budget on
+ * the same placeholder. An idle empty page reloads immediately.
  */
 export function nextTcRowWaitAction(input: {
   attempt: number;
@@ -38,7 +48,32 @@ export function nextTcRowWaitAction(input: {
 }): "done" | "wait-more" | "reload" | "give-up" {
   if (input.rowsFound) return "done";
   if (input.attempt >= input.maxAttempts) return "give-up";
-  return input.skeletonVisible ? "wait-more" : "reload";
+  if (input.skeletonVisible && input.attempt <= 1) return "wait-more";
+  return "reload";
+}
+
+/** Cloudflare interstitial titles served on banco.bice.cl and login.bice.cl. */
+export function isCloudflareInterstitial(title: string): boolean {
+  return CLOUDFLARE_TITLE_RE.test(title.trim());
+}
+
+/**
+ * While a Cloudflare challenge title is up: wait, reload once, then give up.
+ * A cleared title is done even if the elapsed time is still inside the budget.
+ */
+export function nextCloudflareAction(input: {
+  elapsedMs: number;
+  challenged: boolean;
+  reloaded: boolean;
+  timeoutMs?: number;
+  reloadAfterMs?: number;
+}): "done" | "wait" | "reload" | "give-up" {
+  const timeoutMs = input.timeoutMs ?? BICE_CF_CLEAR_TIMEOUT_MS;
+  const reloadAfterMs = input.reloadAfterMs ?? BICE_CF_RELOAD_AFTER_MS;
+  if (!input.challenged) return "done";
+  if (input.elapsedMs >= timeoutMs) return "give-up";
+  if (!input.reloaded && input.elapsedMs >= reloadAfterMs) return "reload";
+  return "wait";
 }
 
 // ─── BICE-specific helpers ───────────────────────────────────────
@@ -60,6 +95,107 @@ export function isLoginUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+async function pageTitle(page: Page): Promise<string> {
+  return page.title().catch(() => "");
+}
+
+/**
+ * Stay on a Cloudflare interstitial until the title changes. Reload once if it
+ * is still the challenge after `BICE_CF_RELOAD_AFTER_MS`, and click a Turnstile
+ * checkbox once if the widget is on the page. Returns false when the budget
+ * runs out with the challenge still up.
+ */
+async function awaitChallengeClear(page: Page, debugLog: string[], label: string): Promise<boolean> {
+  const started = Date.now();
+  let reloaded = false;
+  let nudged = false;
+  while (true) {
+    const title = await pageTitle(page);
+    const action = nextCloudflareAction({
+      elapsedMs: Date.now() - started,
+      challenged: isCloudflareInterstitial(title),
+      reloaded,
+    });
+    if (action === "done") {
+      if (Date.now() - started > 1500) {
+        debugLog.push(`  Cloudflare cleared on ${label} (${describePage(page.url(), title)})`);
+      }
+      return true;
+    }
+    if (action === "give-up") {
+      debugLog.push(`  Cloudflare still up on ${label} (${describePage(page.url(), title)})`);
+      return false;
+    }
+    if (action === "reload") {
+      reloaded = true;
+      debugLog.push(`  Cloudflare still up on ${label}; reloading once`);
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
+      await delay(1500);
+      continue;
+    }
+    if (!nudged && Date.now() - started >= 5000) {
+      nudged = true;
+      if (await nudgeCloudflare(page)) debugLog.push(`  Cloudflare checkbox nudged on ${label}`);
+    }
+    await delay(1000);
+  }
+}
+
+/** Click a visible Turnstile / legacy challenge checkbox. No-op when absent. */
+async function nudgeCloudflare(page: Page): Promise<boolean> {
+  const handle = await page.$(
+    'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[title*="Cloudflare" i], iframe[title*="challenge" i]',
+  );
+  if (handle) {
+    const box = await handle.boundingBox();
+    if (box && box.width > 40 && box.height > 20) {
+      await page.mouse.click(box.x + Math.min(28, box.width / 4), box.y + box.height / 2).catch(() => {});
+      return true;
+    }
+  }
+  const legacy = await page.$("#challenge-stage input[type='checkbox']");
+  if (!legacy) return false;
+  await legacy.click().catch(() => {});
+  return true;
+}
+
+/**
+ * Poll open pages until `#username` is on a page whose title is not the
+ * Cloudflare interstitial. A login host that is still "Just a moment..." does
+ * not count. Reloads that challenged page once.
+ */
+async function findLoginFormPage(browser: { pages(): Promise<Page[]> }, debugLog: string[]): Promise<Page | null> {
+  const started = Date.now();
+  const budget = BICE_CF_CLEAR_TIMEOUT_MS + 15_000;
+  let reloaded = false;
+  while (Date.now() - started < budget) {
+    const pages = await browser.pages();
+    for (const candidate of pages) {
+      const title = await pageTitle(candidate);
+      const url = candidate.url();
+      if (isCloudflareInterstitial(title)) {
+        const action = nextCloudflareAction({
+          elapsedMs: Date.now() - started,
+          challenged: true,
+          reloaded,
+        });
+        if (action === "reload") {
+          reloaded = true;
+          debugLog.push(`  Cloudflare still up (${describePage(url, title)}); reloading once`);
+          await candidate.reload({ waitUntil: "domcontentloaded", timeout: 20000 }).catch(() => {});
+          if (await nudgeCloudflare(candidate)) debugLog.push("  Cloudflare checkbox nudged on login host");
+        }
+        continue;
+      }
+      if (!isLoginUrl(url)) continue;
+      const username = await candidate.$("#username").catch(() => null);
+      if (username) return candidate;
+    }
+    await delay(1000);
+  }
+  return null;
 }
 
 async function openPersonasFromDropdown(
@@ -86,47 +222,56 @@ async function login(
   doSave: (page: Page, name: string) => Promise<void>,
 ): Promise<{ success: boolean; error?: string; screenshot?: string; activePage?: Page }> {
   debugLog.push("1. Navigating to bank homepage...");
-  const homepageLoaded = await page.goto(BANK_URL, { waitUntil: "networkidle2", timeout: 30000 }).then(() => true, () => false);
-  await delay(2000);
+  // domcontentloaded, not networkidle: the Cloudflare interstitial often never
+  // goes idle, and navigating away before it clears drops cf_clearance.
+  await page.goto(BANK_URL, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
+  const homeTitle = await pageTitle(page);
+  if (isCloudflareInterstitial(homeTitle)) {
+    debugLog.push(`  Homepage is a Cloudflare challenge (${describePage(page.url(), homeTitle)})`);
+    await awaitChallengeClear(page, debugLog, "homepage");
+  } else {
+    await delay(2000);
+  }
   await doSave(page, "01-homepage");
 
   debugLog.push("2. Opening login dropdown...");
-  const loginDropdown = homepageLoaded ? await page.$("#login-dropdown") : null;
+  let loginDropdown = await page.$("#login-dropdown");
+  if (!loginDropdown && !isCloudflareInterstitial(await pageTitle(page))) {
+    try {
+      await page.waitForSelector("#login-dropdown", { timeout: 10000 });
+      loginDropdown = await page.$("#login-dropdown");
+    } catch { /* menu never rendered; fall through to ingreso */ }
+  }
   const personasLink = loginDropdown ? await openPersonasFromDropdown(page, loginDropdown, debugLog) : null;
 
   if (personasLink) {
     debugLog.push("3. Clicking 'Personas'...");
     await personasLink.click();
   } else {
-    const title = await page.title().catch(() => "");
+    const title = await pageTitle(page);
     debugLog.push(`  Homepage login menu not available (${describePage(page.url(), title)})`);
     debugLog.push(`3. Going straight to ${BICE_PERSONAS_LOGIN_URL}...`);
     await page.goto(BICE_PERSONAS_LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 30000 }).catch(() => {});
+    if (isCloudflareInterstitial(await pageTitle(page))) {
+      debugLog.push(`  Login entry is a Cloudflare challenge (${describePage(page.url(), await pageTitle(page))})`);
+      await awaitChallengeClear(page, debugLog, "ingreso");
+    }
   }
 
-  // Multi-redirect: banco.bice.cl → portalpersonas → login.bice.cl (antes auth.bice.cl)
+  // Multi-redirect: banco.bice.cl → portalpersonas → login.bice.cl (antes auth.bice.cl).
+  // Reaching login.bice.cl is not enough: that host also serves "Just a moment...".
   debugLog.push("4. Waiting for login form...");
-  const browser = page.browser();
-  let loginPage = page;
+  const loginPage = await findLoginFormPage(page.browser(), debugLog);
+  if (!loginPage) {
+    const title = await pageTitle(page);
+    debugLog.push(`  Login form not found on ${describePage(page.url(), title)}`);
+    const ss = await page.screenshot({ encoding: "base64" });
+    return { success: false, error: "No se cargó la página de login (timeout)", screenshot: ss as string };
+  }
   try {
-    await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error("timeout")), 25000);
-      const interval = setInterval(async () => {
-        const allPages = await browser.pages();
-        for (const p of allPages) {
-          if (isLoginUrl(p.url())) {
-            loginPage = p;
-            clearInterval(interval);
-            clearTimeout(timeout);
-            resolve();
-            return;
-          }
-        }
-      }, 1000);
-    });
     await loginPage.waitForSelector("#username", { timeout: 15000 });
   } catch {
-    const title = await loginPage.title().catch(() => "");
+    const title = await pageTitle(loginPage);
     debugLog.push(`  Login form not found on ${describePage(loginPage.url(), title)}`);
     const ss = await loginPage.screenshot({ encoding: "base64" });
     return { success: false, error: "No se cargó la página de login (timeout)", screenshot: ss as string };
@@ -506,8 +651,16 @@ async function extractTcMovementsFromPage(page: Page, source: MovementSource): P
   const raw = await page.evaluate(() => {
     const results: Array<{ date: string; description: string; amount: string; installments: string }> = [];
 
-    // Use app-transaction-row elements (BICE's actual DOM structure)
-    const rows = document.querySelectorAll("app-transaction-row");
+    // Light DOM plus open shadow roots. Angular usually emulates encapsulation,
+    // but a stuck list has also shown up only inside a shadow host.
+    const rows: Element[] = [];
+    const visit = (root: ParentNode) => {
+      root.querySelectorAll("app-transaction-row").forEach((el) => rows.push(el));
+      root.querySelectorAll("*").forEach((el) => {
+        if (el.shadowRoot) visit(el.shadowRoot);
+      });
+    };
+    visit(document);
 
     for (const row of rows) {
       // Date: div.date
@@ -605,7 +758,14 @@ async function clickBilledPeriod(page: Page, periodIndex: number): Promise<boole
 
 async function inspectTcRowState(page: Page): Promise<{ rowCount: number; skeletonVisible: boolean }> {
   return page.evaluate(() => {
-    const rowCount = document.querySelectorAll("app-transaction-row").length;
+    let rowCount = 0;
+    const visit = (root: ParentNode) => {
+      rowCount += root.querySelectorAll("app-transaction-row").length;
+      root.querySelectorAll("*").forEach((el) => {
+        if (el.shadowRoot) visit(el.shadowRoot);
+      });
+    };
+    visit(document);
     const body = document.body?.innerText || "";
     const skeletonVisible =
       rowCount === 0 &&
@@ -615,18 +775,35 @@ async function inspectTcRowState(page: Page): Promise<{ rowCount: number; skelet
   }).catch(() => ({ rowCount: 0, skeletonVisible: false }));
 }
 
+/** Scroll the movement list into view so a below-the-fold skeleton can start loading. */
+async function scrollTcMovementList(page: Page, debugLog: string[]): Promise<void> {
+  const scrolled = await page.evaluate(() => {
+    const target = document.querySelector(
+      "[class*='skeleton'], [class*='Skeleton'], app-transaction-row, [class*='transaction']",
+    );
+    if (target) {
+      target.scrollIntoView({ block: "center" });
+      return "element";
+    }
+    window.scrollTo(0, document.body.scrollHeight);
+    return "bottom";
+  }).catch(() => "");
+  if (scrolled) debugLog.push(`TC: Scrolled movement list into view (${scrolled})`);
+}
+
 /**
  * Wait for TC transaction rows with retries. Uses a per-attempt timeout plus
  * conditional reload when the page looks idle (no skeleton) but still empty.
  */
 async function waitForTcTransactionRows(page: Page, debugLog: string[]): Promise<boolean> {
   debugLog.push("TC: Waiting for transaction data to load...");
+  await scrollTcMovementList(page, debugLog);
 
   for (let attempt = 1; attempt <= BICE_TC_ROW_ATTEMPTS; attempt++) {
     try {
       await page.waitForSelector("app-transaction-row", { timeout: BICE_TC_ROW_TIMEOUT_MS });
     } catch {
-      /* fall through to state check */
+      /* fall through to state check, including open shadow roots */
     }
 
     const state = await inspectTcRowState(page);
@@ -653,16 +830,24 @@ async function waitForTcTransactionRows(page: Page, debugLog: string[]): Promise
       continue;
     }
 
-    // reload: soft reload of the TC movements page, then wait again
-    await page.reload({ waitUntil: "networkidle2", timeout: 30000 }).catch(async () => {
+    await scrollTcMovementList(page, debugLog);
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 }).catch(async () => {
       await page.goto("https://portalpersonas.bice.cl/movimientos-tc", {
-        waitUntil: "networkidle2",
+        waitUntil: "domcontentloaded",
         timeout: 30000,
       }).catch(() => {});
     });
     await delay(2000);
   }
 
+  const hint = await page.evaluate(() => ({
+    iframes: document.querySelectorAll("iframe").length,
+    skeletons: document.querySelectorAll("[class*='skeleton'], [class*='Skeleton']").length,
+    busy: document.querySelectorAll("[aria-busy='true']").length,
+  })).catch(() => null);
+  if (hint) {
+    debugLog.push(`TC: still empty (iframes=${hint.iframes}, skeletons=${hint.skeletons}, busy=${hint.busy})`);
+  }
   debugLog.push(`TC: Transaction rows did not appear after ${BICE_TC_ROW_ATTEMPTS} attempts`);
   return false;
 }
@@ -762,6 +947,7 @@ async function scrapeBice(session: BrowserSession, options: ScraperOptions): Pro
   const accountCountBeforeTc = movements.length;
   const tcNav = await navigateToTcMovements(activePage, debugLog);
   if (tcNav) {
+    if (await clickTcTab(activePage, "no facturados")) debugLog.push("TC: Clicked unbilled tab");
     const rowsReady = await waitForTcTransactionRows(activePage, debugLog);
     if (!rowsReady) {
       await saveFailureArtifacts(activePage, { bank, label: "tc-rows-timeout", debugLog });

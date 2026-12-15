@@ -1,12 +1,16 @@
 import { describe, it, expect } from "vitest";
 import {
+  BICE_CF_CLEAR_TIMEOUT_MS,
+  BICE_CF_RELOAD_AFTER_MS,
   BICE_EMPTY_SCRAPE_ERROR,
   BICE_PERSONAS_LOGIN_URL,
   BICE_TC_ROW_ATTEMPTS,
   BICE_TC_ROW_TIMEOUT_MS,
   describePage,
+  isCloudflareInterstitial,
   isEmptyBiceScrape,
   isLoginUrl,
+  nextCloudflareAction,
   nextTcRowWaitAction,
 } from "./bice.js";
 
@@ -52,10 +56,13 @@ describe("nextTcRowWaitAction", () => {
     ).toBe("done");
   });
 
-  it("waits longer while a skeleton is visible, otherwise reloads", () => {
+  it("waits once while a skeleton is visible, then reloads a stuck skeleton", () => {
     expect(
       nextTcRowWaitAction({ attempt: 1, maxAttempts: 4, rowsFound: false, skeletonVisible: true }),
     ).toBe("wait-more");
+    expect(
+      nextTcRowWaitAction({ attempt: 2, maxAttempts: 4, rowsFound: false, skeletonVisible: true }),
+    ).toBe("reload");
     expect(
       nextTcRowWaitAction({ attempt: 1, maxAttempts: 4, rowsFound: false, skeletonVisible: false }),
     ).toBe("reload");
@@ -70,6 +77,24 @@ describe("nextTcRowWaitAction", () => {
   it("uses a multi-attempt budget longer than a single flat 20s wait", () => {
     expect(BICE_TC_ROW_ATTEMPTS).toBeGreaterThanOrEqual(3);
     expect(BICE_TC_ROW_TIMEOUT_MS).toBeGreaterThanOrEqual(15_000);
+  });
+});
+
+describe("Cloudflare interstitial", () => {
+  it("recognizes the challenge title on the homepage and the login host", () => {
+    expect(isCloudflareInterstitial("Just a moment...")).toBe(true);
+    expect(isCloudflareInterstitial("  Un momento…  ")).toBe(true);
+    expect(isCloudflareInterstitial("Checking your browser")).toBe(true);
+    expect(isCloudflareInterstitial("Banco BICE")).toBe(false);
+    expect(isCloudflareInterstitial("")).toBe(false);
+  });
+
+  it("waits, reloads once, then gives up while the challenge title stays", () => {
+    expect(nextCloudflareAction({ elapsedMs: 1000, challenged: false, reloaded: false })).toBe("done");
+    expect(nextCloudflareAction({ elapsedMs: BICE_CF_RELOAD_AFTER_MS - 1, challenged: true, reloaded: false })).toBe("wait");
+    expect(nextCloudflareAction({ elapsedMs: BICE_CF_RELOAD_AFTER_MS, challenged: true, reloaded: false })).toBe("reload");
+    expect(nextCloudflareAction({ elapsedMs: BICE_CF_RELOAD_AFTER_MS + 1000, challenged: true, reloaded: true })).toBe("wait");
+    expect(nextCloudflareAction({ elapsedMs: BICE_CF_CLEAR_TIMEOUT_MS, challenged: true, reloaded: true })).toBe("give-up");
   });
 });
 
