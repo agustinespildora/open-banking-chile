@@ -26,6 +26,7 @@ concurrency:
 
 jobs:
   build:
+    name: Build
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -102,6 +103,7 @@ jobs:
           retention-days: 1
 
   publish:
+    name: Publish
     needs: build
     if: needs.build.outputs.skip == 'false'
     runs-on: ubuntu-24.04
@@ -140,6 +142,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   release:
+    name: Release
     needs: [build, publish]
     if: needs.build.outputs.dist_tag == 'latest'
     runs-on: ubuntu-24.04
