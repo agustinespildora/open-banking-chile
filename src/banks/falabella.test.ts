@@ -5,6 +5,10 @@ import {
   falabellaLoginBounced,
   falabellaLoginIncomplete,
   FALABELLA_LOGIN_CONFIGS_ERROR,
+  FALABELLA_LOGIN_REJECTED_ERROR,
+  emptyFalabellaLoginCallSignal,
+  noteFalabellaLoginConsole,
+  noteFalabellaLoginResponse,
   FALABELLA_LOGIN_INCOMPLETE_ERROR,
   FALABELLA_LOGIN_SELECTORS,
   falabellaLoginErrorCode,
@@ -187,6 +191,33 @@ describe("falabella login configs", () => {
     );
     expect(falabellaLoginErrorCode("https://www.bancofalabella.cl/dashboard")).toBe(null);
     expect(FALABELLA_LOGIN_CONFIGS_ERROR).toMatch(/errorMessage/);
+    expect(FALABELLA_LOGIN_REJECTED_ERROR).toMatch(/rechazar el llamado de login/);
+  });
+
+  it("treats a started login call as a rejected request, not an empty store", () => {
+    const signal = emptyFalabellaLoginCallSignal();
+    expect(signal.loginCallStarted).toBe(false);
+    noteFalabellaLoginConsole(signal, "unrelated");
+    expect(signal.loginCallStarted).toBe(false);
+    noteFalabellaLoginConsole(signal, "CALLING CLOUD!!");
+    noteFalabellaLoginConsole(signal, "CALLING BFF!!");
+    expect(signal.loginCallStarted).toBe(true);
+    expect(signal.blockedStatus).toBe(null);
+
+    const blocked = emptyFalabellaLoginCallSignal();
+    noteFalabellaLoginResponse(blocked, {
+      url: "https://bff.bancofalabella.cl/login/v2/authentication-web",
+      status: 403,
+    });
+    expect(blocked.loginCallStarted).toBe(true);
+    expect(blocked.blockedStatus).toBe(403);
+    noteFalabellaLoginResponse(blocked, {
+      url: "https://www.bancofalabella.cl/api/analytics",
+      status: 500,
+    });
+    expect(blocked.blockedStatus).toBe(403);
+    noteFalabellaLoginResponse(blocked, { url: "not a url", status: 500 });
+    expect(blocked.blockedStatus).toBe(403);
   });
 
   it("keeps the in-page wait self-contained so Playwright can serialize it", () => {

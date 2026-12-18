@@ -1,16 +1,20 @@
 import * as fs from "fs";
 import * as path from "path";
-import { chromium, type Browser, type Page } from "playwright-core";
+import { chromium, type Browser, type ConsoleMessage, type Page, type Response } from "playwright-core";
 import type { BankMovement, BankScraper, CreditCardBalance, MovementSource, ScrapeResult, ScraperOptions } from "../types.js";
 import { MOVEMENT_SOURCE } from "../types.js";
 import { DebugLog, delay, deduplicateAcrossSources, deduplicateMovements, findChrome, monthYearLabel, normalizeDate, normalizeOwner, normalizeInstallments, parseChileanAmount, createCartolaDateContext, applyMonthYearHeader, resolveCartolaDate } from "../utils.js";
 import {
   FALABELLA_LOGIN_CONFIGS_ERROR,
   FALABELLA_LOGIN_INCOMPLETE_ERROR,
+  FALABELLA_LOGIN_REJECTED_ERROR,
   FALABELLA_LOGIN_SELECTORS,
+  emptyFalabellaLoginCallSignal,
   falabellaLoginBounced,
   falabellaLoginErrorCode,
   falabellaLoginIncomplete,
+  noteFalabellaLoginConsole,
+  noteFalabellaLoginResponse,
   submitFalabellaLogin,
 } from "./falabella-login.js";
 import { saveFailureArtifacts } from "../debug-artifacts.js";
@@ -119,6 +123,15 @@ async function login(
   // and clave live on screen at the same time.
   debugLog.push("2. Opening login form...");
   progress("Ingresando a Mi cuenta...");
+  const loginCall = emptyFalabellaLoginCallSignal();
+  const onLoginConsole = (msg: ConsoleMessage) => {
+    noteFalabellaLoginConsole(loginCall, msg.text());
+  };
+  const onLoginResponse = (res: Response) => {
+    noteFalabellaLoginResponse(loginCall, { url: res.url(), status: res.status() });
+  };
+  page.on("console", onLoginConsole);
+  page.on("response", onLoginResponse);
   try {
     await submitFalabellaLogin(page, rut, password, debugLog);
   } catch (err) {
@@ -127,6 +140,9 @@ async function login(
     await screenshotIfEnabled(page, "02-login-form", doScreenshots, debugLog);
     const ss = await page.screenshot().then((b) => b.toString("base64")).catch(() => undefined);
     return { success: false, error: `No se pudo completar el formulario de login: ${message}`, screenshot: ss };
+  } finally {
+    page.off("console", onLoginConsole);
+    page.off("response", onLoginResponse);
   }
   await screenshotIfEnabled(page, "02-login-form", doScreenshots, debugLog);
   progress("Iniciando sesión...");
@@ -177,16 +193,24 @@ async function login(
 
   if (falabellaLoginBounced(page.url())) {
     const code = falabellaLoginErrorCode(page.url());
+    const ss = await page.screenshot().then((b) => b.toString("base64")).catch(() => undefined);
+    if (loginCall.loginCallStarted) {
+      debugLog.push(
+        loginCall.blockedStatus
+          ? `  Homepage reloaded with errorMessage=${code ?? "(none)"} after the login call (HTTP ${loginCall.blockedStatus})`
+          : `  Homepage reloaded with errorMessage=${code ?? "(none)"} after the login call`,
+      );
+      return { success: false, error: FALABELLA_LOGIN_REJECTED_ERROR, screenshot: ss };
+    }
     debugLog.push(
       code
-        ? `  Homepage reloaded with errorMessage=${code} (login configs were not ready at submit)`
-        : "  Homepage reloaded with errorMessage (login configs were not ready at submit)",
+        ? `  Homepage reloaded with errorMessage=${code} before the login call`
+        : "  Homepage reloaded with errorMessage before the login call",
     );
     if (loginAttempt < 2) {
       debugLog.push("  Retrying login once");
       return login(page, { ...opts, loginAttempt: loginAttempt + 1 });
     }
-    const ss = await page.screenshot().then((b) => b.toString("base64")).catch(() => undefined);
     return { success: false, error: FALABELLA_LOGIN_CONFIGS_ERROR, screenshot: ss };
   }
 
