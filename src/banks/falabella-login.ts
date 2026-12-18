@@ -63,13 +63,64 @@ export const FALABELLA_LOGIN_INCOMPLETE_ERROR =
  * ("store de configuraciones sin hidratar"). The Ingresar button enables
  * from a valid RUT and a 6-digit clave alone, so a click before that store
  * hydrates reloads the public homepage and looks like the form closed.
+ * The same query is also what the site assigns when the login call itself
+ * fails. That case is `FALABELLA_LOGIN_REJECTED_ERROR`, not this one.
  */
 export const FALABELLA_LOGIN_CONFIGS_ERROR =
   "Banco Falabella no completó el login: el sitio recargó la portada con errorMessage (configuraciones de login sin hidratar).";
 
+/**
+ * Homepage bounce after the page already started the login call
+ * (`CALLING CLOUD` / `CALLING BFF` / …). The store the handler reads was
+ * truthy; the call was rejected. Not proof the config store was empty.
+ */
+export const FALABELLA_LOGIN_REJECTED_ERROR =
+  "Banco Falabella no completó el login: el sitio recargó la portada con errorMessage después de rechazar el llamado de login.";
+
 /** True when the public site bounced the login back onto `/?errorMessage=…`. */
 export function falabellaLoginBounced(url: string): boolean {
   return /[?&]errorMessage=/.test(url);
+}
+
+export type FalabellaLoginCallSignal = {
+  loginCallStarted: boolean;
+  blockedStatus: number | null;
+};
+
+export function emptyFalabellaLoginCallSignal(): FalabellaLoginCallSignal {
+  return { loginCallStarted: false, blockedStatus: null };
+}
+
+/** The site logs `CALLING CLOUD!!` / `CALLING BFF!!` only after configs are truthy. */
+export function noteFalabellaLoginConsole(signal: FalabellaLoginCallSignal, text: string): void {
+  if (text.startsWith("CALLING ")) signal.loginCallStarted = true;
+}
+
+/**
+ * A failed login response. Ignores every other request. Does not keep the URL.
+ * Status is recorded only for HTTP errors.
+ */
+export function noteFalabellaLoginResponse(
+  signal: FalabellaLoginCallSignal,
+  input: { url: string; status: number },
+): void {
+  let host = "";
+  let path = "";
+  try {
+    const parsed = new URL(input.url);
+    host = parsed.host;
+    path = parsed.pathname;
+  } catch {
+    return;
+  }
+  const isLoginCall =
+    host === "bff.bancofalabella.cl" ||
+    path.includes("/oauth") ||
+    path.includes("/narya") ||
+    path.includes("/login/");
+  if (!isLoginCall) return;
+  signal.loginCallStarted = true;
+  if (input.status >= 400) signal.blockedStatus = input.status;
 }
 
 /**
