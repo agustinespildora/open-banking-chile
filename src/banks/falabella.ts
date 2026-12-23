@@ -5,11 +5,13 @@ import type { BankMovement, BankScraper, CreditCardBalance, MovementSource, Scra
 import { MOVEMENT_SOURCE } from "../types.js";
 import { DebugLog, delay, deduplicateAcrossSources, deduplicateMovements, findChrome, monthYearLabel, normalizeDate, normalizeOwner, normalizeInstallments, parseChileanAmount, createCartolaDateContext, applyMonthYearHeader, resolveCartolaDate } from "../utils.js";
 import {
+  FALABELLA_LOGIN_BOUNCE_ATTEMPTS,
   FALABELLA_LOGIN_CONFIGS_ERROR,
   FALABELLA_LOGIN_INCOMPLETE_ERROR,
   FALABELLA_LOGIN_REJECTED_ERROR,
   FALABELLA_LOGIN_SELECTORS,
   emptyFalabellaLoginCallSignal,
+  falabellaLoginBounceAction,
   falabellaLoginBounced,
   falabellaLoginErrorCode,
   falabellaLoginIncomplete,
@@ -200,18 +202,28 @@ async function login(
           ? `  Homepage reloaded with errorMessage=${code ?? "(none)"} after the login call (HTTP ${loginCall.blockedStatus})`
           : `  Homepage reloaded with errorMessage=${code ?? "(none)"} after the login call`,
       );
-      return { success: false, error: FALABELLA_LOGIN_REJECTED_ERROR, screenshot: ss };
+    } else {
+      debugLog.push(
+        code
+          ? `  Homepage reloaded with errorMessage=${code} before the login call`
+          : "  Homepage reloaded with errorMessage before the login call",
+      );
     }
-    debugLog.push(
-      code
-        ? `  Homepage reloaded with errorMessage=${code} before the login call`
-        : "  Homepage reloaded with errorMessage before the login call",
-    );
-    if (loginAttempt < 2) {
-      debugLog.push("  Retrying login once");
+    const bounceAction = falabellaLoginBounceAction({
+      loginAttempt,
+      loginCallStarted: loginCall.loginCallStarted,
+    });
+    if (bounceAction === "retry") {
+      debugLog.push(
+        `  Retrying login (attempt ${loginAttempt + 1} of ${FALABELLA_LOGIN_BOUNCE_ATTEMPTS})`,
+      );
       return login(page, { ...opts, loginAttempt: loginAttempt + 1 });
     }
-    return { success: false, error: FALABELLA_LOGIN_CONFIGS_ERROR, screenshot: ss };
+    return {
+      success: false,
+      error: bounceAction === "rejected" ? FALABELLA_LOGIN_REJECTED_ERROR : FALABELLA_LOGIN_CONFIGS_ERROR,
+      screenshot: ss,
+    };
   }
 
   if (await page.locator(FALABELLA_LOGIN_SELECTORS.password).first().isVisible().catch(() => false)) {

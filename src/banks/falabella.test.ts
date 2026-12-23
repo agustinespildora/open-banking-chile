@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   excludeLoanCalculator,
   falabellaDrawerConfigsReady,
+  falabellaLoginBounceAction,
   falabellaLoginBounced,
   falabellaLoginIncomplete,
+  FALABELLA_LOGIN_BOUNCE_ATTEMPTS,
   FALABELLA_LOGIN_CONFIGS_ERROR,
   FALABELLA_LOGIN_REJECTED_ERROR,
   emptyFalabellaLoginCallSignal,
@@ -192,6 +194,21 @@ describe("falabella login configs", () => {
     expect(falabellaLoginErrorCode("https://www.bancofalabella.cl/dashboard")).toBe(null);
     expect(FALABELLA_LOGIN_CONFIGS_ERROR).toMatch(/errorMessage/);
     expect(FALABELLA_LOGIN_REJECTED_ERROR).toMatch(/rechazar el llamado de login/);
+  });
+
+  it("retries a homepage errorMessage bounce until 4 attempts, then fails", () => {
+    expect(FALABELLA_LOGIN_BOUNCE_ATTEMPTS).toBe(4);
+
+    for (const loginCallStarted of [false, true]) {
+      expect(falabellaLoginBounceAction({ loginAttempt: 1, loginCallStarted })).toBe("retry");
+      expect(falabellaLoginBounceAction({ loginAttempt: 2, loginCallStarted })).toBe("retry");
+      expect(falabellaLoginBounceAction({ loginAttempt: 3, loginCallStarted })).toBe("retry");
+    }
+
+    expect(falabellaLoginBounceAction({ loginAttempt: 4, loginCallStarted: true })).toBe("rejected");
+    expect(falabellaLoginBounceAction({ loginAttempt: 4, loginCallStarted: false })).toBe("configs");
+    expect(FALABELLA_LOGIN_REJECTED_ERROR).toMatch(/rechazar el llamado de login/);
+    expect(FALABELLA_LOGIN_CONFIGS_ERROR).toMatch(/configuraciones de login sin hidratar/);
   });
 
   it("treats a started login call as a rejected request, not an empty store", () => {
