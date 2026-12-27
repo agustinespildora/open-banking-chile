@@ -17,9 +17,24 @@ import {
   fiberHasFalabellaLoginConfig,
   formOwnerHasFalabellaLoginConfig,
   formatFalabellaLoginRut,
+  isFalabellaLoginCall,
   isFalabellaLoginConfig,
   resolveFalabellaLoginSurface,
 } from "./falabella-login.js";
+
+describe("isFalabellaLoginCall", () => {
+  it("matches the BFF and the auth paths", () => {
+    expect(isFalabellaLoginCall("https://bff.bancofalabella.cl/login/v2/authentication-web")).toBe(true);
+    expect(isFalabellaLoginCall("https://www.bancofalabella.cl/oauth/token")).toBe(true);
+    expect(isFalabellaLoginCall("https://www.bancofalabella.cl/narya/session")).toBe(true);
+  });
+
+  it("ignores analytics, assets and non-URLs", () => {
+    expect(isFalabellaLoginCall("https://www.bancofalabella.cl/api/analytics")).toBe(false);
+    expect(isFalabellaLoginCall("https://www.bancofalabella.cl/static/app.js")).toBe(false);
+    expect(isFalabellaLoginCall("not a url")).toBe(false);
+  });
+});
 
 describe("formatFalabellaLoginRut", () => {
   it("inserts a dash before the DV when the RUT has no separator", () => {

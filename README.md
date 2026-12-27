@@ -327,6 +327,7 @@ Campos opcionales en `BankMovement`:
 - No hay analytics, telemetría, ni tracking.
 - Las credenciales se pasan por env vars, nunca se guardan en disco.
 - Los screenshots de debug pueden contener datos sensibles — no los compartas.
+- Con `OPEN_BANKING_CHILE_DEBUG_DIR`, cada falla escribe `<banco>-<etapa>-<fecha>.png|.html|.json`. Antes de la captura se vacían los inputs y cada dígito del texto visible pasa a `•` (la página se restaura después); el `.json` dice si la captura quedó enmascarada (`masked`) y guarda la URL sin query, el título, el texto de error visible y las señales de Cloudflare. El HTML aún incluye scripts y atributos: sanéalo antes de subirlo a otro lado.
 - Lee [SECURITY.md](SECURITY.md) para más detalles.
 
 ## Arquitectura

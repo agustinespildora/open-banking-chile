@@ -15,11 +15,18 @@ import {
   falabellaLoginBounced,
   falabellaLoginErrorCode,
   falabellaLoginIncomplete,
+  isFalabellaLoginCall,
   noteFalabellaLoginConsole,
   noteFalabellaLoginResponse,
   submitFalabellaLogin,
 } from "./falabella-login.js";
 import { saveFailureArtifacts } from "../debug-artifacts.js";
+import {
+  MAX_LOGIN_NETWORK_LINES,
+  describeLoginResponse,
+  isLoggableLoginResponse,
+  urlHostPath,
+} from "../login-network.js";
 import {
   classifyDashboard,
   FALABELLA_CMR_HOP2_ATTEMPTS,
@@ -132,11 +139,42 @@ async function login(
   const onLoginResponse = (res: Response) => {
     noteFalabellaLoginResponse(loginCall, { url: res.url(), status: res.status() });
   };
+  // Separate from `onLoginResponse`, which detaches as soon as Ingresar is
+  // clicked: the login call answers during the post-submit wait below.
+  let networkLines = 0;
+  const onLoginNetwork = (res: Response) => {
+    const request = res.request();
+    if (
+      !isFalabellaLoginCall(res.url()) ||
+      !isLoggableLoginResponse({ method: request.method(), resourceType: request.resourceType() }) ||
+      networkLines >= MAX_LOGIN_NETWORK_LINES
+    ) {
+      return;
+    }
+    networkLines += 1;
+    const status = res.status();
+    const headers = res.headers();
+    const readBody = status >= 300 && status < 400 ? Promise.resolve(null) : res.text().catch(() => null);
+    void readBody.then((body) => {
+      debugLog.push(
+        describeLoginResponse({
+          method: request.method(),
+          url: res.url(),
+          status,
+          contentType: headers["content-type"] ?? "",
+          location: headers["location"] ?? null,
+          body,
+        }),
+      );
+    });
+  };
   page.on("console", onLoginConsole);
   page.on("response", onLoginResponse);
+  page.on("response", onLoginNetwork);
   try {
     await submitFalabellaLogin(page, rut, password, debugLog);
   } catch (err) {
+    page.off("response", onLoginNetwork);
     const message = err instanceof Error ? err.message : String(err);
     debugLog.push(`  Login form failed: ${message}`);
     await screenshotIfEnabled(page, "02-login-form", doScreenshots, debugLog);
@@ -151,6 +189,8 @@ async function login(
 
   await page.waitForLoadState("networkidle").catch(() => {});
   await delay(8000);
+  page.off("response", onLoginNetwork);
+  debugLog.push(`  Login network: ${networkLines} login response(s) seen; landed on ${urlHostPath(page.url())}`);
   await screenshotIfEnabled(page, "03-after-login", doScreenshots, debugLog);
 
   // Close post-login popups
