@@ -4,6 +4,7 @@ import {
   falabellaDrawerConfigsReady,
   falabellaLoginBounceAction,
   falabellaLoginBounced,
+  falabellaLoginMayRetry,
   falabellaLoginIncomplete,
   FALABELLA_LOGIN_BOUNCE_ATTEMPTS,
   FALABELLA_LOGIN_CONFIGS_ERROR,
@@ -211,18 +212,44 @@ describe("falabella login configs", () => {
     expect(FALABELLA_LOGIN_REJECTED_ERROR).toMatch(/rechazar el llamado de login/);
   });
 
-  it("retries a homepage errorMessage bounce until 4 attempts, then fails", () => {
-    expect(FALABELLA_LOGIN_BOUNCE_ATTEMPTS).toBe(4);
-
-    for (const loginCallStarted of [false, true]) {
-      expect(falabellaLoginBounceAction({ loginAttempt: 1, loginCallStarted })).toBe("retry");
-      expect(falabellaLoginBounceAction({ loginAttempt: 2, loginCallStarted })).toBe("retry");
-      expect(falabellaLoginBounceAction({ loginAttempt: 3, loginCallStarted })).toBe("retry");
+  it("never resubmits once the bank has answered the login call", () => {
+    // A redirect onto ?errorMessage= after the call counts as answered.
+    for (const loginAttempt of [1, 2, 3, 4]) {
+      expect(falabellaLoginBounceAction({ loginAttempt, loginCallStarted: true })).toBe("rejected");
+      expect(falabellaLoginMayRetry({ loginAttempt, loginCallStarted: true })).toBe(false);
     }
 
-    expect(falabellaLoginBounceAction({ loginAttempt: 4, loginCallStarted: true })).toBe("rejected");
-    expect(falabellaLoginBounceAction({ loginAttempt: 4, loginCallStarted: false })).toBe("configs");
+    let submissions = 0;
+    for (let loginAttempt = 1; loginAttempt <= FALABELLA_LOGIN_BOUNCE_ATTEMPTS; loginAttempt++) {
+      submissions += 1;
+      const action = falabellaLoginBounceAction({ loginAttempt, loginCallStarted: true });
+      if (action !== "retry") break;
+    }
+    expect(submissions).toBe(1);
     expect(FALABELLA_LOGIN_REJECTED_ERROR).toMatch(/rechazar el llamado de login/);
+  });
+
+  it("still retries a pre-call failure: page never loaded, or the login call never fired", () => {
+    expect(FALABELLA_LOGIN_BOUNCE_ATTEMPTS).toBe(4);
+
+    // Page never loaded, and a form failure before the call, share this gate.
+    expect(falabellaLoginMayRetry({ loginAttempt: 1, loginCallStarted: false })).toBe(true);
+    expect(falabellaLoginMayRetry({ loginAttempt: 2, loginCallStarted: false })).toBe(true);
+    expect(falabellaLoginMayRetry({ loginAttempt: 3, loginCallStarted: false })).toBe(true);
+    expect(falabellaLoginMayRetry({ loginAttempt: 4, loginCallStarted: false })).toBe(false);
+
+    // Homepage bounce before the login call (configs never hydrated).
+    expect(falabellaLoginBounceAction({ loginAttempt: 1, loginCallStarted: false })).toBe("retry");
+    expect(falabellaLoginBounceAction({ loginAttempt: 2, loginCallStarted: false })).toBe("retry");
+    expect(falabellaLoginBounceAction({ loginAttempt: 3, loginCallStarted: false })).toBe("retry");
+    expect(falabellaLoginBounceAction({ loginAttempt: 4, loginCallStarted: false })).toBe("configs");
+
+    let submissions = 0;
+    for (let loginAttempt = 1; loginAttempt <= FALABELLA_LOGIN_BOUNCE_ATTEMPTS; loginAttempt++) {
+      submissions += 1;
+      if (!falabellaLoginMayRetry({ loginAttempt, loginCallStarted: false })) break;
+    }
+    expect(submissions).toBe(4);
     expect(FALABELLA_LOGIN_CONFIGS_ERROR).toMatch(/configuraciones de login sin hidratar/);
   });
 
