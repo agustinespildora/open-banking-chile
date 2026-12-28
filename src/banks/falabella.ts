@@ -13,6 +13,7 @@ import {
   emptyFalabellaLoginCallSignal,
   falabellaLoginBounceAction,
   falabellaLoginBounced,
+  falabellaLoginMayRetry,
   falabellaLoginErrorCode,
   falabellaLoginIncomplete,
   isFalabellaLoginCall,
@@ -114,9 +115,25 @@ async function login(
 ): Promise<{ success: true } | { success: false; error: string; screenshot?: string }> {
   const { rut, password, debugLog, doScreenshots, progress, retryLogin } = opts;
   const loginAttempt = opts.loginAttempt ?? 1;
+  const retryPreCall = (why: string): boolean => {
+    if (!falabellaLoginMayRetry({ loginAttempt, loginCallStarted: false })) return false;
+    debugLog.push(
+      `  ${why}; retrying login (attempt ${loginAttempt + 1} of ${FALABELLA_LOGIN_BOUNCE_ATTEMPTS})`,
+    );
+    return true;
+  };
   debugLog.push("1. Navigating to bank homepage...");
   progress("Abriendo sitio del banco...");
-  await page.goto(BANK_URL, { waitUntil: "domcontentloaded" });
+  try {
+    await page.goto(BANK_URL, { waitUntil: "domcontentloaded" });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    debugLog.push(`  Homepage failed to load: ${message}`);
+    if (retryPreCall("Page never loaded")) {
+      return login(page, { ...opts, loginAttempt: loginAttempt + 1 });
+    }
+    return { success: false, error: `No se pudo abrir el sitio del banco: ${message}` };
+  }
   await page.waitForLoadState("networkidle").catch(() => {});
   await delay(2000);
 
@@ -139,8 +156,9 @@ async function login(
   const onLoginResponse = (res: Response) => {
     noteFalabellaLoginResponse(loginCall, { url: res.url(), status: res.status() });
   };
-  // Separate from `onLoginResponse`, which detaches as soon as Ingresar is
-  // clicked: the login call answers during the post-submit wait below.
+  // Separate from `onLoginResponse`: this one logs the status and a redacted
+  // body excerpt. Both stay attached through the post-submit wait, because
+  // the login call answers then.
   let networkLines = 0;
   const onLoginNetwork = (res: Response) => {
     const request = res.request();
@@ -171,25 +189,42 @@ async function login(
   page.on("console", onLoginConsole);
   page.on("response", onLoginResponse);
   page.on("response", onLoginNetwork);
+  const detachLoginListeners = () => {
+    page.off("console", onLoginConsole);
+    page.off("response", onLoginResponse);
+    page.off("response", onLoginNetwork);
+  };
   try {
     await submitFalabellaLogin(page, rut, password, debugLog);
   } catch (err) {
-    page.off("response", onLoginNetwork);
+    detachLoginListeners();
     const message = err instanceof Error ? err.message : String(err);
     debugLog.push(`  Login form failed: ${message}`);
+    // The call may already have left the page if the click landed. Do not
+    // type the credentials again once that happened.
+    if (
+      !loginCall.loginCallStarted &&
+      retryPreCall("Login form failed before the login call")
+    ) {
+      return login(page, { ...opts, loginAttempt: loginAttempt + 1 });
+    }
     await screenshotIfEnabled(page, "02-login-form", doScreenshots, debugLog);
     const ss = await page.screenshot().then((b) => b.toString("base64")).catch(() => undefined);
     return { success: false, error: `No se pudo completar el formulario de login: ${message}`, screenshot: ss };
-  } finally {
-    page.off("console", onLoginConsole);
-    page.off("response", onLoginResponse);
   }
   await screenshotIfEnabled(page, "02-login-form", doScreenshots, debugLog);
   progress("Iniciando sesión...");
 
-  await page.waitForLoadState("networkidle").catch(() => {});
-  await delay(8000);
-  page.off("response", onLoginNetwork);
+  // The response, and the redirect onto ?errorMessage=, arrive during this
+  // wait. The signal listener has to stay attached until then, or a call the
+  // bank already answered looks like it never started and the credentials go
+  // out again.
+  try {
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await delay(8000);
+  } finally {
+    detachLoginListeners();
+  }
   debugLog.push(`  Login network: ${networkLines} login response(s) seen; landed on ${urlHostPath(page.url())}`);
   await screenshotIfEnabled(page, "03-after-login", doScreenshots, debugLog);
 
@@ -255,9 +290,12 @@ async function login(
     });
     if (bounceAction === "retry") {
       debugLog.push(
-        `  Retrying login (attempt ${loginAttempt + 1} of ${FALABELLA_LOGIN_BOUNCE_ATTEMPTS})`,
+        `  Retrying login (attempt ${loginAttempt + 1} of ${FALABELLA_LOGIN_BOUNCE_ATTEMPTS}); the login call never started`,
       );
       return login(page, { ...opts, loginAttempt: loginAttempt + 1 });
+    }
+    if (bounceAction === "rejected") {
+      debugLog.push("  Login call already answered; not resubmitting RUT and clave");
     }
     return {
       success: false,

@@ -71,30 +71,46 @@ export const FALABELLA_LOGIN_CONFIGS_ERROR =
 
 /**
  * Homepage bounce after the page already started the login call
- * (`CALLING CLOUD` / `CALLING BFF` / …). The store the handler reads was
- * truthy; the call was rejected. Not proof the config store was empty.
- * Returned only after `FALABELLA_LOGIN_BOUNCE_ATTEMPTS` bounced tries.
+ * (`CALLING CLOUD` / `CALLING BFF` / …), or after the bank answered it
+ * (any login response, including a redirect onto `/?errorMessage=…`).
+ * The RUT and clave are not sent again.
  */
 export const FALABELLA_LOGIN_REJECTED_ERROR =
   "Banco Falabella no completó el login: el sitio recargó la portada con errorMessage después de rechazar el llamado de login.";
 
-/** Total login attempts after a homepage `errorMessage` bounce, including the first. */
+/**
+ * Total login attempts while the login call has not started, including the
+ * first. A page that never loaded, or a form that failed before the call,
+ * uses the same cap.
+ */
 export const FALABELLA_LOGIN_BOUNCE_ATTEMPTS = 4;
 
 export type FalabellaLoginBounceAction = "retry" | "rejected" | "configs";
 
 /**
- * After a homepage `errorMessage` bounce: retry until
- * `FALABELLA_LOGIN_BOUNCE_ATTEMPTS` total, whether or not the login call
- * started. On the last bounce, keep the current final error: rejected-login
- * if the call started, configs if it did not.
+ * Retry only while the login call has not started and attempts remain.
+ * Once the bank has the credentials, a further submit can lock the clave.
+ */
+export function falabellaLoginMayRetry(input: {
+  loginAttempt: number;
+  loginCallStarted: boolean;
+}): boolean {
+  return !input.loginCallStarted && input.loginAttempt < FALABELLA_LOGIN_BOUNCE_ATTEMPTS;
+}
+
+/**
+ * After a homepage `errorMessage` bounce: retry only while the login call
+ * never started, up to `FALABELLA_LOGIN_BOUNCE_ATTEMPTS`. Once the call
+ * started, stop on that bounce. After the last pre-call bounce, the error
+ * is configs (the store never hydrated).
  */
 export function falabellaLoginBounceAction(input: {
   loginAttempt: number;
   loginCallStarted: boolean;
 }): FalabellaLoginBounceAction {
-  if (input.loginAttempt < FALABELLA_LOGIN_BOUNCE_ATTEMPTS) return "retry";
-  return input.loginCallStarted ? "rejected" : "configs";
+  if (input.loginCallStarted) return "rejected";
+  if (falabellaLoginMayRetry(input)) return "retry";
+  return "configs";
 }
 
 /** True when the public site bounced the login back onto `/?errorMessage=…`. */
