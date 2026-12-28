@@ -4,7 +4,10 @@ import * as path from "path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DEBUG_DIR_ENV,
+  maskPage,
+  readPageFacts,
   resolveDebugArtifactsDir,
+  restorePageMask,
   saveFailureArtifacts,
   type DumpablePage,
 } from "./debug-artifacts.js";
@@ -74,5 +77,77 @@ describe("saveFailureArtifacts", () => {
       "<html>dump</html>",
     );
     expect(debugLog.some((l) => l.includes("Failure artifacts:"))).toBe(true);
+    const sidecar = JSON.parse(
+      fs.readFileSync(path.join(tmpDir, files.find((f) => f.endsWith(".json"))!), "utf8"),
+    );
+    expect(sidecar).toMatchObject({ bank: "bice", label: "tc-rows", masked: false });
+    expect(debugLog.some((l) => l.includes("Failure snapshot (NOT masked)"))).toBe(true);
+  });
+
+  it("masks the page for the capture, restores it, and records what the page showed", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "obc-debug-"));
+    process.env[DEBUG_DIR_ENV] = tmpDir;
+    const calls: string[] = [];
+    const page: DumpablePage = {
+      evaluate: async (fn: unknown) => {
+        if (fn === readPageFacts) {
+          calls.push("facts");
+          return { cloudflare: ["turnstile widget"], errorTexts: ["Usuario o clave inválidos."] };
+        }
+        if (fn === maskPage) {
+          calls.push("mask");
+          return 3;
+        }
+        if (fn === restorePageMask) calls.push("restore");
+        return undefined;
+      },
+      screenshot: async ({ path: filePath }) => {
+        calls.push("screenshot");
+        fs.writeFileSync(filePath, "fake-png");
+      },
+      content: async () => {
+        calls.push("content");
+        return "<html>masked</html>";
+      },
+      url: () => "https://login.bice.cl/realms/personas/login-actions/authenticate?session_code=SC",
+      title: async () => "Ingreso Personas",
+    };
+    const debugLog: string[] = [];
+
+    await saveFailureArtifacts(page, { bank: "bice", label: "login", debugLog });
+
+    expect(calls).toEqual(["facts", "mask", "screenshot", "content", "restore"]);
+    const json = fs.readdirSync(tmpDir).find((f) => f.endsWith(".json"))!;
+    expect(JSON.parse(fs.readFileSync(path.join(tmpDir, json), "utf8"))).toMatchObject({
+      bank: "bice",
+      label: "login",
+      masked: true,
+      url: "https://login.bice.cl/realms/personas/login-actions/authenticate",
+      title: "Ingreso Personas",
+      cloudflare: ["turnstile widget"],
+      errorTexts: ["Usuario o clave inválidos."],
+    });
+    expect(debugLog.some((l) => l.includes('Failure snapshot (masked): https://login.bice.cl/realms/personas/login-actions/authenticate "Ingreso Personas"'))).toBe(true);
+  });
+
+  it("restores the page even when the screenshot fails", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "obc-debug-"));
+    process.env[DEBUG_DIR_ENV] = tmpDir;
+    const calls: string[] = [];
+    const page: DumpablePage = {
+      evaluate: async (fn: unknown) => {
+        if (fn === maskPage) calls.push("mask");
+        if (fn === restorePageMask) calls.push("restore");
+        return fn === readPageFacts ? { cloudflare: [], errorTexts: [] } : 1;
+      },
+      screenshot: async () => {
+        throw new Error("target closed");
+      },
+      content: async () => {
+        throw new Error("target closed");
+      },
+    };
+    await saveFailureArtifacts(page, { bank: "falabella", label: "login", debugLog: [] });
+    expect(calls).toEqual(["mask", "restore"]);
   });
 });

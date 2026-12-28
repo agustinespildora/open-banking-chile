@@ -1,7 +1,13 @@
-import type { ElementHandle, Page } from "puppeteer-core";
+import type { ElementHandle, HTTPResponse, Page } from "puppeteer-core";
 import type { BankMovement, BankScraper, ScrapeResult, ScraperOptions, CreditCardBalance, MovementSource } from "../types.js";
 import { MOVEMENT_SOURCE } from "../types.js";
 import { saveFailureArtifacts } from "../debug-artifacts.js";
+import {
+  MAX_LOGIN_NETWORK_LINES,
+  describeLoginResponse,
+  isLoggableLoginResponse,
+  redactLoginText,
+} from "../login-network.js";
 import { closePopups, delay, parseChileanAmount, normalizeDate, deduplicateMovements } from "../utils.js";
 import { runScraper } from "../infrastructure/scraper-runner.js";
 import type { BrowserSession } from "../infrastructure/browser.js";
@@ -118,6 +124,42 @@ export function isLoginUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** What the login page shows when the submit left us on the login host. */
+export type BiceLoginStall = {
+  errorTexts: string[];
+  turnstile: boolean;
+  /** Null when the page has no `cf-turnstile-response` field. */
+  turnstileToken: boolean | null;
+  usernameFilled: boolean | null;
+  loginFormVisible: boolean;
+};
+
+const yesNo = (value: boolean | null) => (value === null ? "n/a" : value ? "yes" : "no");
+
+export function describeBiceLoginStall(state: BiceLoginStall): string {
+  const errors = state.errorTexts.length
+    ? state.errorTexts.map((text) => `"${redactLoginText(text).slice(0, 160)}"`).join(" | ")
+    : "none";
+  return (
+    `  Still on the login host: error text ${errors}; login form ${yesNo(state.loginFormVisible)}; ` +
+    `username filled ${yesNo(state.usernameFilled)}; Turnstile ${yesNo(state.turnstile)}` +
+    (state.turnstile ? `, token ${yesNo(state.turnstileToken)}` : "")
+  );
+}
+
+export const BICE_LOGIN_NO_MESSAGE_ERROR =
+  "Error de login: el banco no mostró un mensaje y la página sigue en el login";
+
+/**
+ * The bank's own message when it shows one. Without one the cause is unknown
+ * (a Turnstile challenge on the form, a slow redirect, a rejected clave), so
+ * the error must not claim invalid credentials.
+ */
+export function biceLoginStallError(errorTexts: string[]): string {
+  const message = errorTexts.find((text) => text.trim().length > 0);
+  return message ? `Error de login: ${redactLoginText(message.trim())}` : BICE_LOGIN_NO_MESSAGE_ERROR;
 }
 
 async function pageTitle(page: Page): Promise<string> {
@@ -338,12 +380,53 @@ async function login(
 
   debugLog.push("7. Submitting login...");
   await doSave(loginPage, "03-pre-submit");
+  let networkLines = 0;
+  const onLoginNetwork = (res: HTTPResponse) => {
+    const request = res.request();
+    let host = "";
+    try { host = new URL(res.url()).hostname; } catch { return; }
+    if (
+      !LOGIN_HOST_RE.test(host) ||
+      !isLoggableLoginResponse({ method: request.method(), resourceType: request.resourceType() }) ||
+      networkLines >= MAX_LOGIN_NETWORK_LINES
+    ) {
+      return;
+    }
+    networkLines += 1;
+    const status = res.status();
+    const headers = res.headers();
+    const readBody = status >= 300 && status < 400 ? Promise.resolve(null) : res.text().catch(() => null);
+    void readBody.then((body) => {
+      debugLog.push(
+        describeLoginResponse({
+          method: request.method(),
+          url: res.url(),
+          status,
+          contentType: headers["content-type"] ?? "",
+          location: headers["location"] ?? null,
+          body,
+        }),
+      );
+    });
+  };
+  loginPage.on("response", onLoginNetwork);
+  const submittedAt = Date.now();
   const submitBtn = await loginPage.$("#kc-login");
   if (submitBtn) await submitBtn.click();
   else await loginPage.keyboard.press("Enter");
 
-  try { await loginPage.waitForNavigation({ timeout: 20000 }); } catch { /* SPA */ }
+  let navigation = "navigated";
+  try {
+    await loginPage.waitForNavigation({ timeout: 20000 });
+  } catch {
+    navigation = "no navigation within 20s";
+  }
   await delay(2000);
+  loginPage.off("response", onLoginNetwork);
+  debugLog.push(
+    `  Login submit: ${navigation} after ${((Date.now() - submittedAt) / 1000).toFixed(1)}s, ` +
+      `${networkLines} login response(s), now on ${describePage(loginPage.url(), await pageTitle(loginPage))}`,
+  );
   await doSave(loginPage, "04-after-login");
 
   // Leaving login.bice.cl is not the portal. The next hop is often the
@@ -360,12 +443,37 @@ async function login(
   }
 
   if (isLoginUrl(loginPage.url())) {
-    const errorText = await loginPage.evaluate(() => {
-      const el = document.querySelector('[class*="error"], [class*="alert"], [role="alert"]');
-      return el ? (el as HTMLElement).innerText?.trim() : null;
-    });
+    const state = await loginPage
+      .evaluate(() => {
+        const texts = Array.from(
+          document.querySelectorAll(
+            '#input-error, #kc-error-message, .kc-feedback-text, [class*="error"], [class*="alert"], [role="alert"]',
+          ),
+        )
+          .map((el) => (el as HTMLElement).innerText?.trim() ?? "")
+          .filter((text) => text.length > 0);
+        const turnstile = document.querySelector(
+          'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], .cf-turnstile',
+        );
+        const token = document.querySelector('input[name="cf-turnstile-response"]') as HTMLInputElement | null;
+        const username = document.querySelector("#username") as HTMLInputElement | null;
+        return {
+          errorTexts: Array.from(new Set(texts)).slice(0, 3),
+          turnstile: !!turnstile,
+          turnstileToken: token ? token.value.length > 0 : null,
+          usernameFilled: username ? username.value.length > 0 : null,
+          loginFormVisible: !!document.querySelector("#kc-form-login, #username"),
+        };
+      })
+      .catch(() => null);
+    if (state) debugLog.push(describeBiceLoginStall(state));
     const ss = await loginPage.screenshot({ encoding: "base64" });
-    return { success: false, error: `Error de login: ${errorText || "Credenciales inválidas"}`, screenshot: ss as string };
+    return {
+      success: false,
+      error: biceLoginStallError(state?.errorTexts ?? []),
+      screenshot: ss as string,
+      activePage: loginPage,
+    };
   }
 
   debugLog.push("8. Login OK!");

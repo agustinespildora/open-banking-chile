@@ -124,23 +124,28 @@ export function noteFalabellaLoginResponse(
   signal: FalabellaLoginCallSignal,
   input: { url: string; status: number },
 ): void {
+  if (!isFalabellaLoginCall(input.url)) return;
+  signal.loginCallStarted = true;
+  if (input.status >= 400) signal.blockedStatus = input.status;
+}
+
+/** Requests that belong to the drawer's login call (BFF, OAuth, narya). */
+export function isFalabellaLoginCall(url: string): boolean {
   let host = "";
   let path = "";
   try {
-    const parsed = new URL(input.url);
+    const parsed = new URL(url);
     host = parsed.host;
     path = parsed.pathname;
   } catch {
-    return;
+    return false;
   }
-  const isLoginCall =
+  return (
     host === "bff.bancofalabella.cl" ||
     path.includes("/oauth") ||
     path.includes("/narya") ||
-    path.includes("/login/");
-  if (!isLoginCall) return;
-  signal.loginCallStarted = true;
-  if (input.status >= 400) signal.blockedStatus = input.status;
+    path.includes("/login/")
+  );
 }
 
 /**

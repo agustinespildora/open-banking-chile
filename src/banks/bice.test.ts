@@ -8,6 +8,9 @@ import {
   BICE_PERSONAS_LOGIN_URL,
   BICE_TC_ROW_ATTEMPTS,
   BICE_TC_ROW_TIMEOUT_MS,
+  BICE_LOGIN_NO_MESSAGE_ERROR,
+  biceLoginStallError,
+  describeBiceLoginStall,
   describePage,
   isCloudflareChallengeText,
   isCloudflareInterstitial,
@@ -49,6 +52,42 @@ describe("isLoginUrl", () => {
     expect(isLoginUrl("https://login.bice.cl.evil.com/")).toBe(false);
     expect(isLoginUrl("https://evil.com/?next=login.bice.cl")).toBe(false);
     expect(isLoginUrl("about:blank")).toBe(false);
+  });
+});
+
+describe("login stall", () => {
+  it("uses the bank's own message when the page shows one", () => {
+    expect(biceLoginStallError(["", " Usuario o clave inválidos. "])).toBe(
+      "Error de login: Usuario o clave inválidos.",
+    );
+  });
+
+  it("does not claim invalid credentials when the page shows no message", () => {
+    expect(biceLoginStallError([])).toBe(BICE_LOGIN_NO_MESSAGE_ERROR);
+    expect(BICE_LOGIN_NO_MESSAGE_ERROR).not.toMatch(/credenciales/i);
+  });
+
+  it("describes the stalled form with redacted error text", () => {
+    expect(
+      describeBiceLoginStall({
+        errorTexts: ["RUT 12.345.678-5 bloqueado"],
+        turnstile: true,
+        turnstileToken: false,
+        usernameFilled: true,
+        loginFormVisible: true,
+      }),
+    ).toBe(
+      '  Still on the login host: error text "RUT [rut] bloqueado"; login form yes; username filled yes; Turnstile yes, token no',
+    );
+    expect(
+      describeBiceLoginStall({
+        errorTexts: [],
+        turnstile: false,
+        turnstileToken: null,
+        usernameFilled: null,
+        loginFormVisible: false,
+      }),
+    ).toBe("  Still on the login host: error text none; login form no; username filled n/a; Turnstile no");
   });
 });
 
